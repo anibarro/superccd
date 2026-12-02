@@ -16,9 +16,11 @@
     "developTint": 0,
     "developVibrance": 0,
     "developWhites": 0,
+    "lumaNoiseReduction": 0,
     "rLumaNoiseReduction": 0,
+    "removeDefects": true,
     "rTransitionDelay": 0.2,
     "rTransitionSmoothness": 0.5,
     "rTransitionStart": 0.9,
-    "version": "2.0.1"
+    "version": "2.1.0"
 }

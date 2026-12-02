@@ -41,6 +41,7 @@
 #include <QStyleOptionGroupBox>
 #include <QStringList>
 #include <QTimer>
+#include <QTransform>
 #include <QWheelEvent>
 #include <QWidget>
 #include <QCoreApplication>
@@ -92,6 +93,14 @@ int sliderFromKelvin(int kelvin)
     return static_cast<int>(std::lround((high - mired) / (high - low) * kTemperatureSliderSteps));
 }
 constexpr int kItemPreviewRotationRole = Qt::UserRole + 1;
+constexpr int kItemIsF200RawRole = Qt::UserRole + 2;
+
+// Files the app opens: S3 Pro / S5 Pro RAF, and F200EXR RAW dumps.
+bool isSupportedInputFile(const QString &file)
+{
+    return file.endsWith(QLatin1String(".raf"), Qt::CaseInsensitive) ||
+        SuperCCDProcessor::isF200ExrRaw(file);
+}
 
 enum class PreviewExportSize {
     FullSize = 0,
@@ -190,6 +199,16 @@ int previewRotationFromMetadata(const SuperCCDMetadata &metadata)
     }
 }
 
+// The camera stores its preview landscape and records the rotation separately,
+// so the list turns the thumbnail the same way as the photo.
+QImage rotatedThumbnail(const QImage &thumbnail, int rotation)
+{
+    if (thumbnail.isNull() || rotation % 360 == 0) {
+        return thumbnail;
+    }
+    return thumbnail.transformed(QTransform().rotate(rotation));
+}
+
 QString displayCameraModel(const SuperCCDMetadata &metadata)
 {
     const QString make = metadata.make.trimmed();
@@ -219,10 +238,30 @@ QString formatShutterSpeed(double shutterSeconds)
     return QStringLiteral("1/%1 s").arg(QString::number(std::round(denominator)));
 }
 
+// EXR DR photos list their DR setting and ISO together, since the two decide
+// how far the shot was underexposed to hold the highlights.
+bool showsDynamicRangeDetail(const SuperCCDMetadata &metadata)
+{
+    return metadata.exrDynamicRangeMode && metadata.dynamicRangePercent > 0;
+}
+
+QString formatCameraSummary(const SuperCCDMetadata &metadata)
+{
+    QStringList parts;
+    const QString model = displayCameraModel(metadata);
+    if (!model.isEmpty()) {
+        parts.append(model);
+    }
+    if (!metadata.filmMode.isEmpty()) {
+        parts.append(metadata.filmMode);
+    }
+    return parts.join(QStringLiteral("  "));
+}
+
 QString formatExposureSummary(const SuperCCDMetadata &metadata)
 {
     QStringList parts;
-    if (metadata.iso > 0) {
+    if (metadata.iso > 0 && !showsDynamicRangeDetail(metadata)) {
         parts.append(QStringLiteral("ISO %1").arg(metadata.iso));
     }
     const QString shutter = formatShutterSpeed(metadata.shutter);
@@ -241,6 +280,18 @@ QString formatLensSummary(const SuperCCDMetadata &metadata)
     if (metadata.focalLength > 0.0) {
         const int precision = std::fabs(metadata.focalLength - std::round(metadata.focalLength)) < 0.05 ? 0 : 1;
         parts.append(QStringLiteral("%1 mm").arg(QString::number(metadata.focalLength, 'f', precision)));
+    }
+    if (!metadata.shootingMode.isEmpty()) {
+        parts.append(metadata.shootingMode);
+    }
+    // Outside EXR DR the setting is still shown when it is not the default.
+    if (showsDynamicRangeDetail(metadata) || metadata.dynamicRangePercent > 100) {
+        parts.append(QStringLiteral("DR%1%2")
+                         .arg(metadata.dynamicRangePercent)
+                         .arg(metadata.dynamicRangeAuto ? QStringLiteral(" (auto)") : QString()));
+    }
+    if (showsDynamicRangeDetail(metadata) && metadata.iso > 0) {
+        parts.append(QStringLiteral("ISO %1").arg(metadata.iso));
     }
     if (!metadata.lensModel.trimmed().isEmpty()) {
         parts.append(metadata.lensModel.trimmed());
@@ -317,7 +368,7 @@ QWidget *createFileListRow(const QString &displayName,
         textLayout->addWidget(label);
     };
 
-    addMetaLabel(displayCameraModel(metadata));
+    addMetaLabel(formatCameraSummary(metadata));
     addMetaLabel(formatExposureSummary(metadata));
     addMetaLabel(formatLensSummary(metadata));
 
@@ -387,6 +438,8 @@ MainWindow::MainWindow(QWidget *parent)
     , m_exportPreviewButton(new QPushButton(tr("Export Preview"), this))
     , m_convertCurrentButton(new QPushButton(tr("Convert"), this))
     , m_convertAllButton(new QPushButton(tr("Convert All"), this))
+    , m_exportRafButton(new QPushButton(tr("Export RAF"), this))
+    , m_exportAllRafButton(new QPushButton(tr("Export All RAF"), this))
     , m_exportPlaneImagesCheckBox(new QCheckBox(tr("Export S/R Planes"), this))
     , m_presetCombo(new QComboBox(this))
     , m_savePresetButton(new QPushButton(tr("Save current"), this))
@@ -461,8 +514,9 @@ MainWindow::MainWindow(QWidget *parent)
     m_chromaNoiseReductionSlider->setRange(0, 100);
     m_chromaNoiseReductionSlider->setValue(0);
     m_chromaNoiseReductionSlider->setToolTip(
-        tr("Smooths color noise in noisy areas: shadows, and R highlights at high ISO. "
-           "0 = off. Only affects the Amaze debayer preview and its exports, not the DNG."));
+        tr("Removes color noise and color blotches. The noise is measured on each shot, "
+           "so the same setting suits every ISO and brightness. 50 is the statistically "
+           "best strength. 0 = off. Applies to the preview and its exports, not the DNG."));
     m_previewZoomSlider->setRange(5, 400);
     m_previewZoomSlider->setValue(kDefaultPreviewZoomSliderValue);
     m_whiteBalancePickerButton->setCheckable(true);
@@ -578,6 +632,8 @@ MainWindow::MainWindow(QWidget *parent)
     QHBoxLayout *convertButtonsLayout = new QHBoxLayout;
     convertButtonsLayout->addWidget(m_convertCurrentButton);
     convertButtonsLayout->addWidget(m_convertAllButton);
+    convertButtonsLayout->addWidget(m_exportRafButton);
+    convertButtonsLayout->addWidget(m_exportAllRafButton);
     convertButtonsLayout->addWidget(m_exportPlaneImagesCheckBox);
     convertButtonsLayout->addStretch();
 
@@ -613,11 +669,6 @@ MainWindow::MainWindow(QWidget *parent)
     lumaNRLayout->addWidget(m_rLumaNoiseReductionSlider, 1);
     lumaNRLayout->addWidget(m_rLumaNoiseReductionSpinBox, 0);
     transitionLayout->addRow(tr("R noise reduction:"), lumaNRLayout);
-
-    QHBoxLayout *chromaNRLayout = new QHBoxLayout;
-    chromaNRLayout->addWidget(m_chromaNoiseReductionSlider, 1);
-    chromaNRLayout->addWidget(m_chromaNoiseReductionSpinBox, 0);
-    transitionLayout->addRow(tr("Chroma noise reduction:"), chromaNRLayout);
 
     QLabel *transitionCurveLabel = new QLabel(tr("Merge curve:"), this);
     transitionLayout->addRow(transitionCurveLabel, m_transitionCurveWidget);
@@ -820,6 +871,35 @@ MainWindow::MainWindow(QWidget *parent)
                          "R photosites."),
                       0, 100, 0, 1.0, 0, detailLayout);
 
+    // Noise reduction works on the scene, so a change develops the preview again
+    // (the develop itself is reused; only the filter runs).
+    m_lumaNoiseReductionSlider = new QSlider(Qt::Horizontal, this);
+    m_lumaNoiseReductionSlider->setRange(0, 100);
+    m_lumaNoiseReductionSlider->setValue(0);
+    m_lumaNoiseReductionSlider->setToolTip(
+        tr("Reduces luminance grain while keeping texture and edges. The noise is "
+           "measured on each shot, so the same setting suits every ISO and brightness. "
+           "50 is the statistically best strength; lower values keep more fine texture. "
+           "0 = off. Applies to the preview and its exports, not the DNG."));
+    m_lumaNoiseReductionSpinBox = new QSpinBox(this);
+    m_lumaNoiseReductionSpinBox->setRange(0, 100);
+    m_lumaNoiseReductionSpinBox->setValue(0);
+    m_lumaNoiseReductionSpinBox->setSingleStep(1);
+    const auto addNoiseRow = [&](const QString &label, QSlider *slider, QSpinBox *spinBox) {
+        QHBoxLayout *row = new QHBoxLayout;
+        row->setContentsMargins(0, 0, 0, 0);
+        row->setSpacing(4);
+        QLabel *rowLabel = new QLabel(label, this);
+        rowLabel->setMinimumWidth(90);
+        rowLabel->setToolTip(slider->toolTip());
+        row->addWidget(rowLabel);
+        row->addWidget(slider, 1);
+        row->addWidget(spinBox, 0);
+        detailLayout->addLayout(row);
+    };
+    addNoiseRow(tr("Noise (luma):"), m_lumaNoiseReductionSlider, m_lumaNoiseReductionSpinBox);
+    addNoiseRow(tr("Noise (color):"), m_chromaNoiseReductionSlider, m_chromaNoiseReductionSpinBox);
+
     previewControlsLayout->addRow(tr("Rotation:"), m_previewRotationCombo);
     
     QHBoxLayout *zoomLayout = new QHBoxLayout;
@@ -828,6 +908,35 @@ MainWindow::MainWindow(QWidget *parent)
     previewControlsLayout->addRow(tr("Zoom:"), zoomLayout);
     
     previewControlsLayout->addRow(m_correctPreviewOutliersCheckBox);
+
+    m_removeDefectsCheckBox = new QCheckBox(tr("Remove dead pixels (F200EXR)"), this);
+    m_removeDefectsCheckBox->setChecked(true);
+    m_removeDefectsCheckBox->setToolTip(
+        tr("Replaces dead and hot photosites from their neighbours before demosaicing: "
+           "the ones in the saved map of this camera body, and clear cases found on the "
+           "shot. Also applies to EXR DR DNGs."));
+    previewControlsLayout->addRow(m_removeDefectsCheckBox);
+    m_markDefectButton = new QPushButton(tr("Mark dead pixel"), this);
+    m_markDefectButton->setCheckable(true);
+    m_markDefectButton->setToolTip(
+        tr("Click on a dot in the preview to add it to the dead pixel map of this camera "
+           "body. The map is saved and applied to every shot of that camera. Zoom in to "
+           "100% or more to hit it."));
+    m_learnDefectsButton = new QPushButton(tr("Find in listed files"), this);
+    m_learnDefectsButton->setToolTip(
+        tr("Looks at all listed F200EXR files and adds to each camera's map the photosites "
+           "that read high in several of them: those are sensor defects, not detail."));
+    m_clearDefectsButton = new QPushButton(tr("Clear map"), this);
+    m_clearDefectsButton->setToolTip(tr("Removes the saved dead pixel map of this camera body."));
+    {
+        QHBoxLayout *row = new QHBoxLayout;
+        row->setContentsMargins(0, 0, 0, 0);
+        row->addWidget(m_markDefectButton);
+        row->addWidget(m_learnDefectsButton);
+        row->addWidget(m_clearDefectsButton);
+        row->addStretch();
+        previewControlsLayout->addRow(row);
+    }
     previewControlsLayout->addRow(m_autoPreviewCheckBox);
 
     // Wrap preview group in scrollable area - constrain height to ~2 sliders tall
@@ -902,6 +1011,11 @@ MainWindow::MainWindow(QWidget *parent)
     connect(selectFolderButton, &QPushButton::clicked, this, &MainWindow::onSelectOutputFolder);
     connect(m_convertCurrentButton, &QPushButton::clicked, this, &MainWindow::onConvertCurrent);
     connect(m_convertAllButton, &QPushButton::clicked, this, &MainWindow::onConvertAll);
+    connect(m_exportRafButton, &QPushButton::clicked, this, [this]() { onExportRaf(false); });
+    connect(m_exportAllRafButton, &QPushButton::clicked, this, [this]() { onExportRaf(true); });
+    m_exportRafButton->setToolTip(tr("Save the selected FinePix F200EXR RAW as a RAF (S200EXR format), "
+                                     "with EXIF and preview from the camera JPEG of the same shot."));
+    m_exportAllRafButton->setToolTip(tr("Save every FinePix F200EXR RAW in the list as a RAF."));
     connect(m_showPreviewButton, &QPushButton::clicked, this, &MainWindow::showPreviewWindow);
     connect(m_previewButton, &QPushButton::clicked, this, &MainWindow::onUpdatePreview);
     connect(m_exportPreviewButton, &QPushButton::clicked, this, &MainWindow::onExportPreview);
@@ -925,6 +1039,7 @@ MainWindow::MainWindow(QWidget *parent)
             this, [this](bool) { pushExposureToolsFromCache(); });
     connect(m_fileList, &QListWidget::currentRowChanged, this, [this](int row) {
         m_whiteBalancePickerButton->setChecked(false);
+        updateImageControls();
         if (row >= 0) {
             const QListWidgetItem *item = m_fileList->item(row);
             const int metadataRotation = item ? item->data(kItemPreviewRotationRole).toInt() : 0;
@@ -968,6 +1083,9 @@ MainWindow::MainWindow(QWidget *parent)
         queueAutoPreview();
     });
     connect(m_chromaNoiseReductionSlider, &QSlider::sliderReleased, this, [this]() {
+        queueAutoPreview();
+    });
+    connect(m_lumaNoiseReductionSlider, &QSlider::sliderReleased, this, [this]() {
         queueAutoPreview();
     });
     // Keep the visual merge curve in sync with the sliders.
@@ -1015,6 +1133,56 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_previewRotationCombo, &QComboBox::currentIndexChanged, this, [this](int) {
         queueAutoPreview();
     });
+    connect(m_removeDefectsCheckBox, &QCheckBox::toggled, this, [this](bool) {
+        queueAutoPreview();
+    });
+    connect(m_markDefectButton, &QPushButton::toggled, this, [this](bool enabled) {
+        if (enabled) {
+            m_whiteBalancePickerButton->setChecked(false);
+            m_previewLabel->setCursor(Qt::CrossCursor);
+            showStatus(tr("Click on a dead pixel in the preview."));
+        } else {
+            m_previewLabel->setCursor(Qt::OpenHandCursor);
+        }
+    });
+    connect(m_learnDefectsButton, &QPushButton::clicked, this, [this]() {
+        QStringList paths;
+        for (int i = 0; i < m_fileList->count(); ++i) {
+            paths << listItemPath(m_fileList->item(i));
+        }
+        m_busy = true;
+        updateControls(true);
+        showStatus(tr("Looking for dead pixels in %1 file(s)...").arg(paths.size()));
+        QCoreApplication::processEvents();
+        QString message;
+        const bool changed = m_processor.learnSensorDefects(paths, message);
+        m_busy = false;
+        updateControls(false);
+        if (changed && hasCurrentPreview()) {
+            onUpdatePreview();
+        }
+        showStatus(message);
+    });
+    connect(m_clearDefectsButton, &QPushButton::clicked, this, [this]() {
+        QListWidgetItem *current = m_fileList->currentItem();
+        if (!current) {
+            return;
+        }
+        const QString path = listItemPath(current);
+        const int count = m_processor.sensorDefectCount(path);
+        if (QMessageBox::question(this, tr("Clear dead pixel map"),
+                                  tr("Remove the saved map of %1 dead pixel(s) for this camera? "
+                                     "This cannot be undone.").arg(count))
+            != QMessageBox::Yes) {
+            return;
+        }
+        QString message;
+        const bool cleared = m_processor.clearSensorDefects(path, message);
+        if (cleared && hasCurrentPreview()) {
+            onUpdatePreview();
+        }
+        showStatus(message);
+    });
     connect(m_correctPreviewOutliersCheckBox,
             &QCheckBox::toggled,
             this,
@@ -1051,6 +1219,9 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_chromaNoiseReductionSlider, &QSlider::valueChanged, this, [this](int value) {
         m_chromaNoiseReductionSpinBox->setValue(value);
     });
+    connect(m_lumaNoiseReductionSlider, &QSlider::valueChanged, this, [this](int value) {
+        m_lumaNoiseReductionSpinBox->setValue(value);
+    });
     connect(m_previewZoomSlider, &QSlider::valueChanged, this, [this](int value) {
         m_previewZoomSpinBox->setValue(value);
     });
@@ -1083,6 +1254,12 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_chromaNoiseReductionSpinBox, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int value) {
         if (m_chromaNoiseReductionSlider->value() != value) {
             m_chromaNoiseReductionSlider->setValue(value);
+            queueAutoPreview();
+        }
+    });
+    connect(m_lumaNoiseReductionSpinBox, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int value) {
+        if (m_lumaNoiseReductionSlider->value() != value) {
+            m_lumaNoiseReductionSlider->setValue(value);
             queueAutoPreview();
         }
     });
@@ -1168,6 +1345,10 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
         switch (event->type()) {
         case QEvent::MouseButtonPress: {
             QMouseEvent *mouseEvent = static_cast<QMouseEvent *>(event);
+            if (m_markDefectButton->isChecked() && mouseEvent->button() == Qt::LeftButton) {
+                markDefectAt(previewCanvasPosition(watched, mouseEvent->position()));
+                return true;
+            }
             if (pickerActive && mouseEvent->button() == Qt::LeftButton) {
                 const QPointF canvasPosition =
                     previewCanvasPosition(watched, mouseEvent->position());
@@ -1278,7 +1459,7 @@ void MainWindow::dragEnterEvent(QDragEnterEvent *event)
         for (const QUrl &url : event->mimeData()->urls()) {
             if (url.isLocalFile()) {
                 const QString file = url.toLocalFile();
-                if (file.endsWith(QLatin1String(".raf"), Qt::CaseInsensitive)) {
+                if (isSupportedInputFile(file)) {
                     event->acceptProposedAction();
                     return;
                 }
@@ -1300,7 +1481,7 @@ void MainWindow::dropEvent(QDropEvent *event)
         if (!url.isLocalFile())
             continue;
         const QString file = url.toLocalFile();
-        if (!file.endsWith(QLatin1String(".raf"), Qt::CaseInsensitive))
+        if (!isSupportedInputFile(file))
             continue;
 
         // Check if already in list
@@ -1329,7 +1510,10 @@ void MainWindow::dropEvent(QDropEvent *event)
             QString metadataErr;
             SuperCCDProcessor::extractEmbeddedThumbnail(file, thumbnail, &thumbErr);
             SuperCCDProcessor::readMetadata(file, metadata, &metadataErr);
-            item->setData(kItemPreviewRotationRole, previewRotationFromMetadata(metadata));
+            const int rotation = previewRotationFromMetadata(metadata);
+            thumbnail = rotatedThumbnail(thumbnail, rotation);
+            item->setData(kItemPreviewRotationRole, rotation);
+            item->setData(kItemIsF200RawRole, SuperCCDProcessor::isF200ExrDump(file));
             if (!thumbErr.isEmpty()) {
                 item->setToolTip(item->toolTip() + QStringLiteral("\nThumbnail error: %1").arg(thumbErr));
             }
@@ -1348,6 +1532,7 @@ void MainWindow::dropEvent(QDropEvent *event)
             m_fileList->setCurrentRow(m_fileList->count() - 1);
         }
         showStatus(tr("Added %1 file(s) by drag and drop.").arg(newFiles.size()));
+        updateControls(m_busy);
     }
 
     event->acceptProposedAction();
@@ -1358,7 +1543,8 @@ void MainWindow::onAddFiles()
     QStringList files = QFileDialog::getOpenFileNames(this,
                                                       tr("Select Fujifilm RAF files"),
                                                       QString(),
-                                                      tr("RAF files (*.raf);;All files (*)"));
+                                                      tr("Fujifilm raw files (*.raf *.raw *.am);;RAF files (*.raf);;"
+                                                         "F200EXR RAW files (*.raw *.am);;All files (*)"));
     if (files.isEmpty())
         return;
 
@@ -1382,7 +1568,10 @@ void MainWindow::onAddFiles()
             QString metadataErr;
             SuperCCDProcessor::extractEmbeddedThumbnail(file, thumbnail, &thumbErr);
             SuperCCDProcessor::readMetadata(file, metadata, &metadataErr);
-            item->setData(kItemPreviewRotationRole, previewRotationFromMetadata(metadata));
+            const int rotation = previewRotationFromMetadata(metadata);
+            thumbnail = rotatedThumbnail(thumbnail, rotation);
+            item->setData(kItemPreviewRotationRole, rotation);
+            item->setData(kItemIsF200RawRole, SuperCCDProcessor::isF200ExrDump(file));
             if (!thumbErr.isEmpty()) {
                 item->setToolTip(item->toolTip() + QStringLiteral("\nThumbnail error: %1").arg(thumbErr));
             }
@@ -1401,6 +1590,7 @@ void MainWindow::onAddFiles()
     if (!m_fileList->currentItem() && m_fileList->count() > 0) {
         m_fileList->setCurrentRow(m_fileList->count() - 1);
     }
+    updateControls(m_busy);
 }
 
 void MainWindow::onRemoveSelectedFiles()
@@ -1598,6 +1788,62 @@ void MainWindow::onConvertAll()
     updateControls(false);
 }
 
+void MainWindow::onExportRaf(bool allFiles)
+{
+    QStringList inputs;
+    if (allFiles) {
+        for (int i = 0; i < m_fileList->count(); ++i) {
+            if (m_fileList->item(i)->data(kItemIsF200RawRole).toBool()) {
+                inputs.append(listItemPath(m_fileList->item(i)));
+            }
+        }
+    } else if (const QListWidgetItem *current = m_fileList->currentItem();
+               current && current->data(kItemIsF200RawRole).toBool()) {
+        inputs.append(listItemPath(current));
+    }
+    if (inputs.isEmpty()) {
+        showStatus(tr("RAF export works on FinePix F200EXR RAW files. Select one first."));
+        return;
+    }
+
+    const QString outputFolder = m_outputFolder->text().trimmed();
+    if (outputFolder.isEmpty()) {
+        showStatus(tr("Please select an output folder."));
+        return;
+    }
+
+    m_busy = true;
+    updateControls(true);
+    int exported = 0;
+    QStringList failures;
+    for (const QString &inputPath : inputs) {
+        const QFileInfo info(inputPath);
+        showStatus(tr("Exporting %1 as RAF (%2 of %3)...")
+                       .arg(info.fileName())
+                       .arg(exported + failures.size() + 1)
+                       .arg(inputs.size()));
+        QCoreApplication::processEvents();
+        const QString outputPath = QDir(outputFolder).filePath(info.completeBaseName() + QStringLiteral(".RAF"));
+        QString error;
+        if (m_processor.exportRaf(inputPath, outputPath, error)) {
+            ++exported;
+        } else {
+            failures.append(QStringLiteral("%1: %2").arg(info.fileName(), error));
+        }
+    }
+    m_busy = false;
+    updateControls(false);
+
+    if (failures.isEmpty()) {
+        showStatus(tr("Exported %1 RAF file(s) to %2.").arg(exported).arg(outputFolder));
+    } else {
+        showStatus(tr("Exported %1 RAF file(s); %2 failed. %3")
+                       .arg(exported)
+                       .arg(failures.size())
+                       .arg(failures.first()));
+    }
+}
+
 void MainWindow::onUpdatePreview()
 {
     QListWidgetItem *current = m_fileList->currentItem();
@@ -1713,17 +1959,19 @@ void MainWindow::onExportPreview()
             [updateQualityAvailability](int) { updateQualityAvailability(); });
     updateQualityAvailability();
 
+    // The choice follows the developed image, not the method: an image at about
+    // 6 MP already (AMaZE on S3/S5 Pro, one F200EXR set, EXR DR) is exported as
+    // it is, since resampling it by a few percent would only cost sharpness.
     QComboBox *sizeComboBox = new QComboBox(&dialog);
-    const bool amazeSelected = currentPreviewMethod() == PreviewMethod::AmazeDebayer;
-    if (amazeSelected) {
+    const double megapixels = m_scene
+        ? static_cast<double>(m_scene->width) * static_cast<double>(m_scene->height) / 1.0e6
+        : 0.0;
+    sizeComboBox->addItem(tr("Full size (%1 MP)").arg(megapixels, 0, 'f', 1),
+                          static_cast<int>(PreviewExportSize::FullSize));
+    if (m_scene && std::min(m_scene->width, m_scene->height) > kPreviewExportSixMpShortSide * 5 / 4) {
         sizeComboBox->addItem(tr("6 MP"), static_cast<int>(PreviewExportSize::SixMp));
-        sizeComboBox->setCurrentIndex(0);
-        sizeComboBox->setEnabled(false);
     } else {
-        sizeComboBox->addItem(tr("12 MP"), static_cast<int>(PreviewExportSize::FullSize));
-        if (std::min(m_scene->width, m_scene->height) > kPreviewExportSixMpShortSide) {
-            sizeComboBox->addItem(tr("6 MP"), static_cast<int>(PreviewExportSize::SixMp));
-        }
+        sizeComboBox->setEnabled(false);
     }
     const int exportSizeSetting = settingsStore.contains(QStringLiteral("previewExport/size"))
         ? settingsStore.value(QStringLiteral("previewExport/size"), static_cast<int>(PreviewExportSize::FullSize)).toInt()
@@ -1773,9 +2021,10 @@ void MainWindow::onExportPreview()
     const PreviewExportFormat exportFormat =
         static_cast<PreviewExportFormat>(formatComboBox->currentData().toInt());
     const bool includeExif = includeExifCheckBox->isChecked();
-    const QString exportSizeSuffix = exportSize == PreviewExportSize::SixMp
+    const QString exportSizeSuffix = exportSize == PreviewExportSize::SixMp || !m_scene
         ? QStringLiteral("_6MP")
-        : QStringLiteral("_12MP");
+        : QStringLiteral("_%1MP").arg(std::lround(static_cast<double>(m_scene->width) *
+                                                  static_cast<double>(m_scene->height) / 1.0e6));
     const QString extension = exportFormat == PreviewExportFormat::Tiff16
         ? QStringLiteral(".tif")
         : QStringLiteral(".jpg");
@@ -1857,7 +2106,9 @@ void MainWindow::onExportPreview()
 
     settingsStore.setValue(QStringLiteral("previewExport/folder"), targetFolder);
     settingsStore.setValue(QStringLiteral("previewExport/quality"), quality);
-    settingsStore.setValue(QStringLiteral("previewExport/size"), sizeComboBox->currentData().toInt());
+    if (sizeComboBox->isEnabled()) {
+        settingsStore.setValue(QStringLiteral("previewExport/size"), sizeComboBox->currentData().toInt());
+    }
     settingsStore.setValue(QStringLiteral("previewExport/format"), formatComboBox->currentData().toInt());
     settingsStore.setValue(QStringLiteral("previewExport/includeExif"), includeExif);
     showStatus(tr("Preview exported to %1").arg(outputPath));
@@ -1886,6 +2137,7 @@ void MainWindow::updateControls(bool busy)
     m_temperatureAsShotButton->setEnabled(!busy);
     m_previewRotationCombo->setEnabled(!busy);
     m_correctPreviewOutliersCheckBox->setEnabled(!busy);
+    updateImageControls();
     m_showPreviewButton->setEnabled(true);
     m_previewButton->setEnabled(!busy);
     const bool hasCurrentPreview = m_fileList->currentItem() != nullptr
@@ -1895,6 +2147,13 @@ void MainWindow::updateControls(bool busy)
     m_autoPreviewCheckBox->setEnabled(!busy);
     m_convertCurrentButton->setEnabled(!busy && m_fileList->currentItem() != nullptr);
     m_convertAllButton->setEnabled(!busy);
+    bool anyF200 = false;
+    for (int i = 0; i < m_fileList->count() && !anyF200; ++i) {
+        anyF200 = m_fileList->item(i)->data(kItemIsF200RawRole).toBool();
+    }
+    const QListWidgetItem *current = m_fileList->currentItem();
+    m_exportRafButton->setEnabled(!busy && current && current->data(kItemIsF200RawRole).toBool());
+    m_exportAllRafButton->setEnabled(!busy && anyF200);
     m_presetCombo->setEnabled(!busy);
     m_savePresetButton->setEnabled(!busy);
     if (busy) {
@@ -1994,8 +2253,68 @@ void MainWindow::onDevelopChanged()
     updatePreviewDisplay();
 }
 
+void MainWindow::markDefectAt(const QPointF &canvasPosition)
+{
+    QListWidgetItem *current = m_fileList->currentItem();
+    if (!current || !hasCurrentPreview() || !m_previewLabel->rect().contains(canvasPosition.toPoint())) {
+        return;
+    }
+    const QPointF scenePoint = m_previewLabel->scenePosition(canvasPosition);
+    QString message;
+    const bool marked = m_processor.markSensorDefect(listItemPath(current), currentSettings(), scenePoint.x(),
+                                                     scenePoint.y(), message);
+    if (marked) {
+        if (!m_removeDefectsCheckBox->isChecked()) {
+            message += tr(" Turn on Remove dead pixels to apply it.");
+        }
+        onUpdatePreview();
+    }
+    showStatus(message);
+}
+
+void MainWindow::updateImageControls()
+{
+    QListWidgetItem *current = m_fileList->currentItem();
+    const bool f200 = current && SuperCCDProcessor::isF200ExrRaw(listItemPath(current));
+    m_markDefectButton->setEnabled(!m_busy && f200 && hasCurrentPreview());
+    if (!m_markDefectButton->isEnabled()) {
+        m_markDefectButton->setChecked(false);
+    }
+    m_learnDefectsButton->setEnabled(!m_busy && m_fileList->count() > 0);
+    m_clearDefectsButton->setEnabled(!m_busy && f200);
+    // Controls that do nothing for the selected image are disabled.
+    SuperCCDProcessor::ControlRelevance relevance;
+    if (current) {
+        relevance = m_processor.controlRelevance(listItemPath(current), currentSettings());
+    }
+    const bool enable = !m_busy;
+    // F200EXR files have one develop (AMaZE on each pixel set, then the merge
+    // for the shot's mode); the S3/S5 Pro method choice does not apply.
+    m_previewMethodRow->setEnabled(enable && relevance.previewMethod);
+    m_previewMethodRow->setToolTip(relevance.previewMethod
+                                       ? QString()
+                                       : tr("FinePix F200EXR files are always demosaiced with AMaZE on each "
+                                            "pixel set and then merged for the shot's mode."));
+    const QString noTransition =
+        tr("Not used for this image: only S3/S5 Pro files and F200EXR EXR DR shots merge two exposures.");
+    for (QWidget *widget : std::initializer_list<QWidget *>{
+             m_rTransitionStartSlider, m_rTransitionStartSpinBox, m_rTransitionDelaySlider,
+             m_rTransitionDelaySpinBox, m_rTransitionSmoothnessSlider, m_rTransitionSmoothnessSpinBox,
+             m_transitionCurveWidget}) {
+        widget->setEnabled(enable && relevance.transition);
+    }
+    m_transitionCurveWidget->setToolTip(relevance.transition ? QString() : noTransition);
+    m_rLumaNoiseReductionSlider->setEnabled(enable && relevance.rNoiseReduction);
+    m_rLumaNoiseReductionSpinBox->setEnabled(enable && relevance.rNoiseReduction);
+    m_exportPlaneImagesCheckBox->setEnabled(enable && relevance.planeExport);
+    m_removeDefectsCheckBox->setEnabled(enable && relevance.sensorDefects);
+}
+
 void MainWindow::onWhiteBalancePickerToggled(bool enabled)
 {
+    if (enabled && m_markDefectButton) {
+        m_markDefectButton->setChecked(false);
+    }
     m_previewDragging = false;
     m_whiteBalancePickerButton->setText(
         enabled ? tr("White Balance Picker: On") : tr("White Balance Picker: Off"));
@@ -2115,6 +2434,8 @@ void MainWindow::applyParameterSettings(const ConversionSettings &settings)
     const bool oldLumaNRSignals = m_rLumaNoiseReductionSlider->blockSignals(true);
     const bool oldChromaNRSignals = m_chromaNoiseReductionSlider->blockSignals(true);
     const bool oldChromaNRSpinSignals = m_chromaNoiseReductionSpinBox->blockSignals(true);
+    const bool oldSceneLumaNRSignals = m_lumaNoiseReductionSlider->blockSignals(true);
+    const bool oldSceneLumaNRSpinSignals = m_lumaNoiseReductionSpinBox->blockSignals(true);
     const bool oldStartSpinSignals = m_rTransitionStartSpinBox->blockSignals(true);
     const bool oldDelaySpinSignals = m_rTransitionDelaySpinBox->blockSignals(true);
     const bool oldSmoothnessSpinSignals =
@@ -2150,14 +2471,24 @@ void MainWindow::applyParameterSettings(const ConversionSettings &settings)
         std::clamp(static_cast<int>(settings.chromaNoiseReduction * 100.0 + 0.5), 0, 100);
     m_chromaNoiseReductionSlider->setValue(chromaNRValue);
     m_chromaNoiseReductionSpinBox->setValue(chromaNRValue);
+    const int sceneLumaNRValue =
+        std::clamp(static_cast<int>(settings.lumaNoiseReduction * 100.0 + 0.5), 0, 100);
+    m_lumaNoiseReductionSlider->setValue(sceneLumaNRValue);
+    m_lumaNoiseReductionSpinBox->setValue(sceneLumaNRValue);
     m_correctPreviewOutliersCheckBox->setChecked(
         settings.correctPreviewOutliers);
+    {
+        const QSignalBlocker blocker(m_removeDefectsCheckBox);
+        m_removeDefectsCheckBox->setChecked(settings.removeDefects);
+    }
     m_rTransitionStartSlider->blockSignals(oldStartSignals);
     m_rTransitionDelaySlider->blockSignals(oldDelaySignals);
     m_rTransitionSmoothnessSlider->blockSignals(oldSmoothnessSignals);
     m_rLumaNoiseReductionSlider->blockSignals(oldLumaNRSignals);
     m_chromaNoiseReductionSlider->blockSignals(oldChromaNRSignals);
     m_chromaNoiseReductionSpinBox->blockSignals(oldChromaNRSpinSignals);
+    m_lumaNoiseReductionSlider->blockSignals(oldSceneLumaNRSignals);
+    m_lumaNoiseReductionSpinBox->blockSignals(oldSceneLumaNRSpinSignals);
     m_rTransitionStartSpinBox->blockSignals(oldStartSpinSignals);
     m_rTransitionDelaySpinBox->blockSignals(oldDelaySpinSignals);
     m_rTransitionSmoothnessSpinBox->blockSignals(oldSmoothnessSpinSignals);
@@ -2256,6 +2587,8 @@ void MainWindow::applyJsonPreset(const QJsonObject &presetData)
     settings.rTransitionSmoothness = presetData.value(QStringLiteral("rTransitionSmoothness")).toDouble(0.5);
     settings.rLumaNoiseReduction = presetData.value(QStringLiteral("rLumaNoiseReduction")).toDouble(0.0);
     settings.chromaNoiseReduction = presetData.value(QStringLiteral("chromaNoiseReduction")).toDouble(0.0);
+    settings.lumaNoiseReduction = presetData.value(QStringLiteral("lumaNoiseReduction")).toDouble(0.0);
+    settings.removeDefects = presetData.value(QStringLiteral("removeDefects")).toBool(true);
     settings.correctPreviewOutliers = presetData.value(QStringLiteral("correctPreviewOutliers")).toBool(false);
     applyParameterSettings(settings);
 
@@ -2281,6 +2614,8 @@ QJsonObject MainWindow::collectCurrentStateAsJson() const
     presetData[QStringLiteral("rTransitionSmoothness")] = settings.rTransitionSmoothness;
     presetData[QStringLiteral("rLumaNoiseReduction")] = settings.rLumaNoiseReduction;
     presetData[QStringLiteral("chromaNoiseReduction")] = settings.chromaNoiseReduction;
+    presetData[QStringLiteral("lumaNoiseReduction")] = settings.lumaNoiseReduction;
+    presetData[QStringLiteral("removeDefects")] = settings.removeDefects;
     presetData[QStringLiteral("correctPreviewOutliers")] = settings.correctPreviewOutliers;
     for (const DevelopControl &control : m_developControls) {
         presetData[QLatin1String(control.key)] = control.slider->value();
@@ -2400,6 +2735,10 @@ void MainWindow::onPresetSelected(int index)
     // Signals were blocked during loadPreset(), so the normal auto-save
     // path through markPresetModified() was not triggered.
     saveImageSettingsForCurrentFile();
+
+    // Noise reduction and the merge settings live in the scene, which the
+    // develop sliders reuse, so the preset needs a new preview to show them.
+    queueAutoPreview();
 
     showStatus(tr("Preset '%1' applied.").arg(presetName));
 }
@@ -2610,6 +2949,8 @@ ConversionSettings MainWindow::currentSettings() const
     settings.rTransitionSmoothness = static_cast<double>(m_rTransitionSmoothnessSlider->value()) / 100.0;
     settings.rLumaNoiseReduction = static_cast<double>(m_rLumaNoiseReductionSlider->value()) / 100.0;
     settings.chromaNoiseReduction = static_cast<double>(m_chromaNoiseReductionSlider->value()) / 100.0;
+    settings.lumaNoiseReduction = static_cast<double>(m_lumaNoiseReductionSlider->value()) / 100.0;
+    settings.removeDefects = m_removeDefectsCheckBox->isChecked();
     settings.previewRotation = m_previewRotationCombo->currentData().toInt();
     settings.linearChromaSuppression = 1.0;
     settings.correctPreviewOutliers =

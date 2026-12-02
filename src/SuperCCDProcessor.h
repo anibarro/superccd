@@ -5,10 +5,16 @@
 #include "SrMerge.h"
 
 #include <QString>
+#include <QStringList>
 #include <QImage>
 #include <QDateTime>
 #include <array>
+#include <memory>
 #include <vector>
+
+namespace superccd::f200exr {
+struct Capture;
+}
 
 enum class PreviewMethod {
     Reconstruction,    // Old 12MP+6MP reconstruction pipeline
@@ -36,11 +42,20 @@ struct ConversionSettings {
     // R pixel noise reduction. 0..1 strength value.
     // rLumaNoiseReduction reduces luma noise in the R plane before merging.
     double rLumaNoiseReduction = 0.0;
-    // Chroma noise reduction of the AMaZE preview, 0..1. 0 is off.
+    // Noise reduction of the developed scene (SceneDenoise.h), 0..1 each: 0 is
+    // off, 0.5 the statistically best strength, 1.0 twice that.
+    double lumaNoiseReduction = 0.0;
     double chromaNoiseReduction = 0.0;
     double linearChromaSuppression = 1.0;
     bool correctPreviewOutliers = false;
     bool exportPlaneImages = false;  // Export S and R plane images alongside merged DNG
+    // F200EXR: combine both EXR pixel sets (.RAW and .AM) when both exist.
+    bool f200UseBothSets = true;
+    // F200EXR resolution merge: rebuild green across both sets (false = each set alone).
+    bool f200JointDemosaic = true;
+    // F200EXR: replace dead and hot photosites (the camera's saved map, plus the
+    // clear cases found on the shot) before demosaicing.
+    bool removeDefects = true;
 };
 
 struct SuperCCDMetadata {
@@ -48,6 +63,16 @@ struct SuperCCDMetadata {
     QString model;
     QString lensModel;
     QString software;
+    // Shooting mode as the camera recorded it (F200EXR: "EXR DR", "Manual",
+    // "Program AE"...). Empty when unknown.
+    QString shootingMode;
+    // F200EXR film simulation ("Provia", "Velvia", "B&W"...). Empty when unknown.
+    QString filmMode;
+    // F200EXR dynamic range setting in percent (100, 200, 400, 800), whether the
+    // camera chose it, and whether the photo was taken in EXR DR mode.
+    int dynamicRangePercent = 0;
+    bool dynamicRangeAuto = false;
+    bool exrDynamicRangeMode = false;
     QString dateTime;
     int iso = 0;
     double shutter = 0.0;
@@ -97,6 +122,20 @@ public:
                                  const QString &outputPath,
                                  QString *error = nullptr);
 
+    // FinePix F200EXR raw dumps (DSCFnnnn.RAW from the patched firmware). They
+    // are plain Bayer files and go through their own decode path.
+    // Also true for RAFs in the S200EXR format, such as those exported from
+    // F200EXR dumps, which open again as the dumps they came from.
+    static bool isF200ExrRaw(const QString &inputPath);
+    // Only the .RAW dumps themselves (what Export RAF works on).
+    static bool isF200ExrDump(const QString &inputPath);
+
+    // Wraps an F200EXR raw dump as a FinePix S200EXR RAF, with EXIF and preview
+    // from the camera JPEG of the same shot.
+    bool exportRaf(const QString &inputPath,
+                   const QString &outputPath,
+                   QString &error);
+
     bool process(const QString &inputPath,
                  const QString &outputPath,
                  const ConversionSettings &settings,
@@ -108,6 +147,33 @@ public:
                      const ConversionSettings &settings,
                      superccd::SceneImagePtr &scene,
                      QString &error);
+
+    // Which controls do something for a file, so the window can disable the rest.
+    struct ControlRelevance {
+        bool transition = true;      // S->R merge (S3/S5 Pro) or EXR DR highlight merge
+        bool rNoiseReduction = true; // Noise reduction of the R photosites (S3/S5 Pro)
+        bool previewMethod = true;   // Reconstruction / AMaZE choice (S3/S5 Pro)
+        bool planeExport = true;     // S and R plane images (S3/S5 Pro)
+        bool sensorDefects = false;  // Dead pixel removal and map (F200EXR)
+    };
+    // For an F200EXR file this loads the shot (cached) to know its merge mode.
+    ControlRelevance controlRelevance(const QString &inputPath, const ConversionSettings &settings);
+
+    // F200EXR sensor defects, kept per camera body (see F200ExrRaw.h).
+    // Marks the defective photosite nearest to a point of the scene last
+    // rendered for inputPath (x, y in its pixels, as rotated by settings).
+    // False, with the reason in message, when nothing stands out there.
+    bool markSensorDefect(const QString &inputPath,
+                          const ConversionSettings &settings,
+                          double x,
+                          double y,
+                          QString &message);
+    // Adds to each camera's map the photosites that read high in at least three
+    // of the given files and in a fifth of that camera's files among them.
+    bool learnSensorDefects(const QStringList &paths, QString &message);
+    bool clearSensorDefects(const QString &inputPath, QString &message);
+    // Photosites in the saved map of the file's camera; -1 for other files.
+    int sensorDefectCount(const QString &inputPath);
 
 private:
     struct CfaPreviewCache {
@@ -216,7 +282,36 @@ private:
                              int &outHeight,
                              QString &error);
 
+    // The developed scene before outlier correction, noise reduction and
+    // rotation, so that changing only those settings skips the develop. Keep
+    // sameBaseScene in SuperCCDProcessor.cpp in step with ConversionSettings.
+    struct BaseSceneCache {
+        QString path;
+        QDateTime modified;
+        qint64 size = -1;
+        ConversionSettings settings;
+        int defectMapRevision = 0;
+        std::shared_ptr<const superccd::SceneImage> scene;
+    };
+
+    bool renderBaseScene(const QString &inputPath,
+                         const ConversionSettings &settings,
+                         std::shared_ptr<superccd::SceneImage> &scene,
+                         QString &error);
+    bool ensureF200Capture(const QString &inputPath, QString &error);
+    bool renderF200BaseScene(const QString &inputPath,
+                             const ConversionSettings &settings,
+                             std::shared_ptr<superccd::SceneImage> &scene,
+                             QString &error);
+    bool processF200(const QString &inputPath,
+                     const QString &outputPath,
+                     const ConversionSettings &settings,
+                     QString &error);
+
     CfaPreviewCache m_cfaPreviewCache;
+    std::shared_ptr<superccd::f200exr::Capture> m_f200Capture;
+    BaseSceneCache m_baseScene;
+    int m_defectMapRevision = 0; // Bumped when a defect map changes
 };
 
 #endif // SUPERCCDPROCESSOR_H

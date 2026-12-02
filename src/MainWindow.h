@@ -54,6 +54,7 @@ private slots:
     void onSelectOutputFolder();
     void onConvertCurrent();
     void onConvertAll();
+    void onExportRaf(bool allFiles);
     void onUpdatePreview();
     void onExportPreview();
     void onPreviewZoomChanged(int value);
@@ -164,6 +165,8 @@ private:
     QPushButton *m_exportPreviewButton;
     QPushButton *m_convertCurrentButton;
     QPushButton *m_convertAllButton;
+    QPushButton *m_exportRafButton;
+    QPushButton *m_exportAllRafButton;
     QCheckBox *m_exportPlaneImagesCheckBox;
     QComboBox *m_presetCombo;
     QPushButton *m_savePresetButton;
@@ -192,6 +195,15 @@ private:
     QSpinBox *m_rTransitionSmoothnessSpinBox;
     QSpinBox *m_rLumaNoiseReductionSpinBox;
     QSpinBox *m_chromaNoiseReductionSpinBox;
+    QSlider *m_lumaNoiseReductionSlider = nullptr;
+    // F200EXR dead pixels: removal, and the camera's saved map.
+    QCheckBox *m_removeDefectsCheckBox = nullptr;
+    QPushButton *m_markDefectButton = nullptr;
+    QPushButton *m_learnDefectsButton = nullptr;
+    QPushButton *m_clearDefectsButton = nullptr;
+    void markDefectAt(const QPointF &canvasPosition);
+    void updateImageControls();
+    QSpinBox *m_lumaNoiseReductionSpinBox = nullptr;
     TransitionCurveWidget *m_transitionCurveWidget;
     QSpinBox *m_previewZoomSpinBox;
     std::array<DevelopControl, static_cast<size_t>(Develop::Count)> m_developControls;

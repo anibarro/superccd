@@ -1,3 +1,17 @@
+superccd2dng (2.1.0) stable; urgency=low
+
+  * Add experimental FinePix F200EXR support: RAW and .AM files, the 12 MP
+    joint merge, the EXR DR highlight merge, DNG conversion, RAF export in
+    the S200EXR format and per-camera dead pixel maps
+  * Add luminance and color noise reduction driven by the noise measured on
+    each shot, for every camera and both preview methods
+  * Show the F200EXR film simulation, DR setting and ISO in the file list,
+    and turn portrait thumbnails upright
+  * Update the preview when a preset is chosen
+  * Remove the dotted grid on saturated edges of F200EXR 12 MP images
+
+ -- Eduardo Anibarro <anibarro@example.com>  Wed, 02 Dec 2026 12:00:00 +0100
+
 superccd2dng (2.0.1) stable; urgency=low
 
   * Apply the tone curve per channel so bright saturated colors follow the

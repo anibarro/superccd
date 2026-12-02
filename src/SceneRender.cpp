@@ -127,6 +127,18 @@ Matrix3 workFromCameraMatrix(const SceneImage &scene)
     return inverse(cameraFromWork);
 }
 
+} // namespace
+
+std::array<double, 9> rec709FromBalancedCamera(const std::array<double, 9> &xyzToCam)
+{
+    SceneImage scene;
+    scene.xyzToCam = xyzToCam;
+    scene.hasColorMatrix = true;
+    return multiply(inverse(kXyzFromRec709), multiply(kXyzFromRec2020, workFromCameraMatrix(scene)));
+}
+
+namespace {
+
 // ---- White balance ---------------------------------------------------------
 
 struct Uv {
@@ -601,6 +613,68 @@ float SceneNoiseModel::sigma(float level) const
     // Blend over half a stop, matching the gradual handover in the merge.
     const float t = std::min((clamped - rStart) / (0.5f * rStart), 1.0f);
     return s + (r - s) * t;
+}
+
+std::array<double, 3> sceneFromDisplay(const std::array<double, 3> &display)
+{
+    // A renderer with default settings, for its tone curve.
+    struct DefaultTone {
+        SceneImage scene;
+        std::unique_ptr<SceneRenderer> renderer;
+        DefaultTone()
+        {
+            scene.width = 1;
+            scene.height = 1;
+            scene.rgb.assign(3, 0.0f);
+            renderer = std::make_unique<SceneRenderer>(scene, EditParams());
+        }
+    };
+    static const DefaultTone tone;
+    const LinearToOklab &lab = oklab();
+    const auto apply = [](const std::array<float, 9> &m, const double v[3], double out[3]) {
+        for (int r = 0; r < 3; ++r) {
+            out[r] = m[r * 3] * v[0] + m[r * 3 + 1] * v[1] + m[r * 3 + 2] * v[2];
+        }
+    };
+    // Undo the chroma boost in Oklab (in the working space, as the renderer has it).
+    double work[3];
+    apply(lab.rec2020FromRec709, display.data(), work);
+    double lms[3];
+    apply(lab.toLms, work, lms);
+    for (double &v : lms) {
+        v = std::cbrt(v);
+    }
+    double lab3[3];
+    apply(lab.toLab, lms, lab3);
+    lab3[1] /= kBaseChroma;
+    lab3[2] /= kBaseChroma;
+    apply(lab.fromLab, lab3, lms);
+    for (double &v : lms) {
+        v = v * v * v;
+    }
+    apply(lab.fromLms, lms, work);
+    double linear[3];
+    apply(lab.rec709FromRec2020, work, linear);
+    // Undo the tone curve on each channel (it rises monotonically).
+    std::array<double, 3> scene {};
+    for (int c = 0; c < 3; ++c) {
+        if (!(linear[c] > 0.0)) {
+            scene[static_cast<size_t>(c)] = 0.0;
+            continue;
+        }
+        double low = -24.0;
+        double high = 8.0;
+        for (int i = 0; i < 48; ++i) {
+            const double middle = 0.5 * (low + high);
+            if (tone.renderer->toneResponse(std::exp2(middle)) < linear[c]) {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        scene[static_cast<size_t>(c)] = std::exp2(0.5 * (low + high));
+    }
+    return scene;
 }
 
 bool EditParams::operator==(const EditParams &other) const

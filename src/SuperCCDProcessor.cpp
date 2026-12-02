@@ -6,11 +6,14 @@
 #include "AmazeDemosaic.h"
 #include "CfaPlaneAlignment.h"
 #include "DngWriter.h"
+#include "F200ExrRaw.h"
 #include "ParallelProcessing.h"
 #include "PreviewPixelCorrection.h"
+#include "SceneDenoise.h"
 #include "SrMerge.h"
 
 #include <libraw/libraw.h>
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QImageReader>
 #include <QProcess>
@@ -29,6 +32,8 @@
 #include <array>
 #include <future>
 #include <limits>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
 
@@ -1023,50 +1028,6 @@ void suppressFalseColor(std::vector<float> &rgb, int width, int height)
                 pixel[0] = red * scale;
                 pixel[1] = green * scale;
                 pixel[2] = blue * scale;
-            }
-        }
-    });
-}
-
-// AMaZE leaves little false color, and filtering all of its chroma would mute fine
-// colored detail. What it does leave is chroma noise, so the filter is applied in
-// proportion to the expected noise at each pixel: dark or high-ISO areas are cleaned
-// while clean detail keeps its color.
-void suppressNoisyChroma(superccd::SceneImage &scene, double amount)
-{
-    if (amount <= 0.0) {
-        return;
-    }
-    const float strength = static_cast<float>(std::min(amount, 1.0));
-    const size_t pixelCount =
-        static_cast<size_t>(scene.width) * static_cast<size_t>(scene.height);
-    const float mul[3] = {
-        static_cast<float>(scene.asShotMul[0]),
-        static_cast<float>(scene.asShotMul[1]),
-        static_cast<float>(scene.asShotMul[2])};
-
-    std::vector<float> filtered(scene.rgb.size());
-    superccd::parallel::forRanges(0, pixelCount, 65536, [&](size_t begin, size_t end, unsigned) {
-        for (size_t i = begin; i < end; ++i) {
-            filtered[i * 3 + 0] = scene.rgb[i * 3 + 0] * mul[0];
-            filtered[i * 3 + 1] = scene.rgb[i * 3 + 1] * mul[1];
-            filtered[i * 3 + 2] = scene.rgb[i * 3 + 2] * mul[2];
-        }
-    });
-    suppressFalseColor(filtered, scene.width, scene.height);
-
-    constexpr float kCleanNoise = 0.02f; // Relative noise with no filtering
-    constexpr float kNoisyNoise = 0.06f; // Relative noise with full filtering
-    superccd::parallel::forRanges(0, pixelCount, 65536, [&](size_t begin, size_t end, unsigned) {
-        for (size_t i = begin; i < end; ++i) {
-            float *pixel = scene.rgb.data() + i * 3;
-            const float level = std::max(pixel[1] * mul[1], 1.0e-5f);
-            const float t = std::clamp(
-                (scene.noise.sigma(level) / level - kCleanNoise) / (kNoisyNoise - kCleanNoise),
-                0.0f, 1.0f);
-            const float weight = strength * t * t * (3.0f - 2.0f * t);
-            for (size_t channel = 0; channel < 3; ++channel) {
-                pixel[channel] += (filtered[i * 3 + channel] / mul[channel] - pixel[channel]) * weight;
             }
         }
     });
@@ -2452,6 +2413,10 @@ bool SuperCCDProcessor::readMetadata(const QString &inputPath,
 {
     metadata = SuperCCDMetadata{};
 
+    if (isF200ExrRaw(inputPath)) {
+        return superccd::f200exr::readListInfo(inputPath, metadata, nullptr, error);
+    }
+
     LibRaw raw;
     const int result = raw.open_file(inputPath.toUtf8().constData());
     if (result != LIBRAW_SUCCESS) {
@@ -2479,6 +2444,18 @@ bool SuperCCDProcessor::copyExifMetadata(const QString &inputPath,
                                          const QString &outputPath,
                                          QString *error)
 {
+    if (isF200ExrDump(inputPath)) {
+        // The dump has no EXIF of its own; the camera JPEG of the shot does.
+        const QString jpegPath = superccd::f200exr::findCompanionJpeg(inputPath);
+        if (jpegPath.isEmpty()) {
+            if (error) {
+                *error = QStringLiteral("No companion JPEG to copy EXIF from.");
+            }
+            return false;
+        }
+        return copyExifMetadata(jpegPath, outputPath, error);
+    }
+
 #ifdef __APPLE__
     const QString suffix = QFileInfo(outputPath).suffix().toLower();
     if (suffix == QStringLiteral("jpg") || suffix == QStringLiteral("jpeg") ||
@@ -2617,6 +2594,12 @@ bool SuperCCDProcessor::extractEmbeddedThumbnail(const QString &inputPath,
 {
     thumbnail = QImage();
 
+    if (isF200ExrRaw(inputPath)) {
+        SuperCCDMetadata metadata;
+        return superccd::f200exr::readListInfo(inputPath, metadata, &thumbnail, error) &&
+            !thumbnail.isNull();
+    }
+
     LibRaw raw;
     int ret = raw.open_file(inputPath.toUtf8().constData());
     if (ret != LIBRAW_SUCCESS) {
@@ -2696,6 +2679,12 @@ bool SuperCCDProcessor::process(const QString &inputPath,
                                 QString &error)
 {
     logProcessing("process start: %s -> %s", inputPath.toUtf8().constData(), outputPath.toUtf8().constData());
+    if (isF200ExrRaw(inputPath)) {
+        if (outputPath.endsWith(QLatin1String(".raf"), Qt::CaseInsensitive)) {
+            return exportRaf(inputPath, outputPath, error);
+        }
+        return processF200(inputPath, outputPath, settings, error);
+    }
     const char *modeLabel = "6MP CFA";
     switch (settings.exportMode) {
     case ExportMode::RawCfa6MP:
@@ -2978,10 +2967,85 @@ superccd::SrMergeStats SuperCCDProcessor::mergeCached(const ConversionSettings &
                              merged);
 }
 
+namespace {
+// True when two settings develop the same base scene: everything except what
+// renderScene applies afterwards (noise reduction, outliers, rotation).
+bool sameBaseScene(const ConversionSettings &a, const ConversionSettings &b)
+{
+    return a.exportMode == b.exportMode && a.previewMethod == b.previewMethod &&
+           a.rHeadroomScale == b.rHeadroomScale && a.rTransitionStart == b.rTransitionStart &&
+           a.rTransitionDelay == b.rTransitionDelay &&
+           a.rTransitionSmoothness == b.rTransitionSmoothness &&
+           a.rLumaNoiseReduction == b.rLumaNoiseReduction &&
+           a.linearChromaSuppression == b.linearChromaSuppression &&
+           a.exportPlaneImages == b.exportPlaneImages && a.f200UseBothSets == b.f200UseBothSets &&
+           a.f200JointDemosaic == b.f200JointDemosaic && a.removeDefects == b.removeDefects;
+}
+} // namespace
+
 bool SuperCCDProcessor::renderScene(const QString &inputPath,
                                     const ConversionSettings &settings,
                                     superccd::SceneImagePtr &sceneOut,
                                     QString &error)
+{
+    const QFileInfo info(inputPath);
+    BaseSceneCache &cache = m_baseScene;
+    // The F200EXR develop has no method choice: changing it must not develop again.
+    ConversionSettings key = settings;
+    if (isF200ExrRaw(inputPath)) {
+        key.previewMethod = PreviewMethod::AmazeDebayer;
+    }
+    const bool cached = cache.scene && cache.path == inputPath &&
+                        cache.modified == info.lastModified() && cache.size == info.size() &&
+                        cache.defectMapRevision == m_defectMapRevision &&
+                        sameBaseScene(cache.settings, key);
+    if (!cached) {
+        cache = BaseSceneCache();
+        std::shared_ptr<superccd::SceneImage> base;
+        const bool built = isF200ExrRaw(inputPath)
+            ? renderF200BaseScene(inputPath, settings, base, error)
+            : renderBaseScene(inputPath, settings, base, error);
+        if (!built) {
+            return false;
+        }
+        cache.path = inputPath;
+        cache.modified = info.lastModified();
+        cache.size = info.size();
+        cache.settings = key;
+        cache.defectMapRevision = m_defectMapRevision;
+        cache.scene = std::move(base);
+    }
+
+    QElapsedTimer clock;
+    clock.start();
+    auto scene = std::make_shared<superccd::SceneImage>(*cache.scene);
+    if (settings.correctPreviewOutliers) {
+        PreviewPixelCorrection::suppressIsolatedLumaOutliers(scene->rgb, scene->width, scene->height);
+    }
+    superccd::NoiseReductionReport noise;
+    superccd::reduceSceneNoise(*scene, settings.lumaNoiseReduction, settings.chromaNoiseReduction, &noise);
+    superccd::rotateScene(*scene, settings.previewRotation);
+    superccd::finalizeScene(*scene);
+    if (qEnvironmentVariableIsSet("F200EXR_TIMING")) {
+        std::fprintf(stderr, "  [timing] %-34s %6.0f ms\n", "scene: noise reduction", noise.milliseconds);
+        std::fprintf(stderr, "  [timing] %-34s %6lld ms\n", "scene: copy + NR + rotate + finalize",
+                     static_cast<long long>(clock.elapsed()));
+    }
+    if (settings.lumaNoiseReduction > 0.0 || settings.chromaNoiseReduction > 0.0) {
+        logProcessing("noise reduction: luminance %.2f chroma %.2f, measured noise / model Y %.2f "
+                      "C %.2f %.2f, %.0f ms%s",
+                      settings.lumaNoiseReduction, settings.chromaNoiseReduction,
+                      noise.measuredToModel[0], noise.measuredToModel[1], noise.measuredToModel[2],
+                      noise.milliseconds, cached ? " (develop reused)" : "");
+    }
+    sceneOut = std::move(scene);
+    return true;
+}
+
+bool SuperCCDProcessor::renderBaseScene(const QString &inputPath,
+                                        const ConversionSettings &settings,
+                                        std::shared_ptr<superccd::SceneImage> &sceneOut,
+                                        QString &error)
 {
     if (!ensure6MPCache(inputPath, m_cfaPreviewCache, error)) {
         return false;
@@ -3036,7 +3100,6 @@ bool SuperCCDProcessor::renderScene(const QString &inputPath,
                                   static_cast<float>(outputRange / 65535.0), *scene, error)) {
             return false;
         }
-        suppressNoisyChroma(*scene, settings.chromaNoiseReduction);
     } else {
         int rectWidth = 0;
         int rectHeight = 0;
@@ -3065,11 +3128,6 @@ bool SuperCCDProcessor::renderScene(const QString &inputPath,
         });
     }
 
-    if (settings.correctPreviewOutliers) {
-        PreviewPixelCorrection::suppressIsolatedLumaOutliers(
-            scene->rgb, scene->width, scene->height);
-    }
-
     // Levels where each camera channel stops recording, for the highlight
     // reconstruction in the renderer.
     for (size_t color = 0; color < 3; ++color) {
@@ -3078,14 +3136,386 @@ bool SuperCCDProcessor::renderScene(const QString &inputPath,
              cache.calibration.intercept[color]) / white);
     }
 
-    superccd::rotateScene(*scene, settings.previewRotation);
-    superccd::finalizeScene(*scene);
-
     logProcessing("renderScene: %dx%d headroom=%.2f EV blended=%zu replaced=%zu",
                   scene->width, scene->height, scene->headroomEv,
                   mergeStats.blendedSites, mergeStats.replacedSites);
     sceneOut = std::move(scene);
     return true;
+}
+
+namespace {
+superccd::f200exr::DevelopOptions f200DevelopOptions(const ConversionSettings &settings)
+{
+    superccd::f200exr::DevelopOptions options;
+    options.useBothSets = settings.f200UseBothSets;
+    options.jointDemosaic = settings.f200JointDemosaic;
+    options.transitionStart = settings.rTransitionStart;
+    options.transitionWidth = settings.rTransitionDelay;
+    options.transitionSmoothness = settings.rTransitionSmoothness;
+    options.removeDefects = settings.removeDefects;
+    return options;
+}
+
+// The develop options of a capture, with the saved defect map of its camera.
+superccd::f200exr::DevelopOptions f200DevelopOptions(const ConversionSettings &settings,
+                                                     const superccd::f200exr::Capture &capture)
+{
+    superccd::f200exr::DevelopOptions options = f200DevelopOptions(settings);
+    if (settings.removeDefects) {
+        options.knownDefects = superccd::f200exr::loadDefectMap(superccd::f200exr::defectMapKey(capture));
+    }
+    return options;
+}
+} // namespace
+
+bool SuperCCDProcessor::isF200ExrRaw(const QString &inputPath)
+{
+    return superccd::f200exr::isRawDump(inputPath) || superccd::f200exr::isS200ExrRaf(inputPath);
+}
+
+bool SuperCCDProcessor::isF200ExrDump(const QString &inputPath)
+{
+    return superccd::f200exr::isRawDump(inputPath);
+}
+
+bool SuperCCDProcessor::ensureF200Capture(const QString &inputPath, QString &error)
+{
+    const QFileInfo fileInfo(inputPath);
+    if (!fileInfo.exists()) {
+        error = QStringLiteral("Input file does not exist.");
+        return false;
+    }
+    if (m_f200Capture && m_f200Capture->valid &&
+        m_f200Capture->inputPath == inputPath &&
+        m_f200Capture->lastModifiedUtc == fileInfo.lastModified().toUTC() &&
+        m_f200Capture->fileSize == fileInfo.size()) {
+        return true;
+    }
+
+    auto capture = std::make_shared<superccd::f200exr::Capture>();
+    if (!superccd::f200exr::loadCapture(inputPath, *capture, error)) {
+        return false;
+    }
+    logProcessing("F200EXR capture: %s jpeg=%s black=[%.1f %.1f %.1f %.1f] noise=%.1f "
+                  "neutral=[%.4f 1 %.4f] (%s, %d blocks) baseline=%+.2f EV (%s) DR=%d",
+                  inputPath.toUtf8().constData(),
+                  capture->jpegPath.isEmpty() ? "none" : capture->jpegPath.toUtf8().constData(),
+                  capture->black[0], capture->black[1], capture->black[2], capture->black[3],
+                  capture->blackNoise,
+                  capture->neutral[0], capture->neutral[2],
+                  capture->neutralFromJpeg ? "from JPEG" : "default",
+                  capture->matchedBlocks,
+                  capture->baselineEv,
+                  capture->baselineFromJpeg ? "from JPEG" : "from DR setting",
+                  superccd::f200exr::dynamicRangePercent(capture->jpeg));
+    if (capture->hasMain) {
+        logProcessing("F200EXR main set: %s black=[%.1f %.1f %.1f %.1f] gain R=%.4f G=%.4f B=%.4f",
+                      capture->mainPath.toUtf8().constData(),
+                      capture->mainBlack[0], capture->mainBlack[1], capture->mainBlack[2],
+                      capture->mainBlack[3], capture->mainGain[0], capture->mainGain[1],
+                      capture->mainGain[2]);
+    }
+    m_f200Capture = std::move(capture);
+    return true;
+}
+
+bool SuperCCDProcessor::renderF200BaseScene(const QString &inputPath,
+                                            const ConversionSettings &settings,
+                                            std::shared_ptr<superccd::SceneImage> &sceneOut,
+                                            QString &error)
+{
+    using namespace superccd::f200exr;
+    QElapsedTimer totalClock;
+    totalClock.start();
+    if (!ensureF200Capture(inputPath, error)) {
+        return false;
+    }
+    const Capture &capture = *m_f200Capture;
+    const SuperCCDMetadata &metadata = capture.metadata;
+
+    DevelopResult developed;
+    if (!developCapture(capture, f200DevelopOptions(settings, capture), developed, error)) {
+        return false;
+    }
+
+    // The camera JPEG fixes the exposure: 1.0 is raw white times the baseline,
+    // which puts the raw at the brightness the camera rendered (DR200 and DR400
+    // shots are underexposed in the raw by design).
+    const double gain = std::exp2(capture.baselineEv);
+    auto scene = std::make_shared<superccd::SceneImage>();
+    scene->width = developed.width;
+    scene->height = developed.height;
+    scene->rgb = std::move(developed.rgb);
+    const float scale = static_cast<float>(gain);
+    for (float &value : scene->rgb) {
+        value *= scale;
+    }
+
+    scene->iso = metadata.iso > 0 ? metadata.iso : 100.0;
+    scene->headroomEv = std::max(0.0, std::log2(developed.peak * gain));
+    scene->hasColorMatrix = metadata.hasColorMatrix1;
+    scene->xyzToCam = metadata.colorMatrix1;
+    for (size_t channel = 0; channel < 3; ++channel) {
+        scene->asShotMul[channel] = metadata.asShotNeutral[1] / metadata.asShotNeutral[channel];
+        scene->channelCeiling[channel] = static_cast<float>(developed.ceiling[channel] * gain);
+    }
+
+    // Noise: read noise from the masked columns; shot noise for a small-pixel
+    // CCD of roughly 0.5 e-/ADU at ISO 100. In EXR DR the highlights come from
+    // the shorter .AM exposure, scaled up by 1 / gain, which multiplies its read
+    // noise by that factor and its shot noise variance by the same.
+    const double range = kWhiteLevel -
+        (capture.black[0] + capture.black[1] + capture.black[2] + capture.black[3]) * 0.25;
+    const double isoScale = scene->iso / 100.0;
+    scene->noise.sRead = static_cast<float>(capture.blackNoise / range * gain);
+    scene->noise.sShot = static_cast<float>(2.0 * isoScale / range * gain);
+    if (developed.mode == MergeMode::DynamicRange) {
+        const double inverse = 1.0 / capture.mainGain[1];
+        scene->noise.rRead = static_cast<float>(capture.mainBlackNoise / range * inverse * gain);
+        scene->noise.rShot = static_cast<float>(2.0 * isoScale / range * inverse * gain);
+        scene->noise.rStart = static_cast<float>(settings.rTransitionStart * gain);
+    } else {
+        scene->noise.rStart = 1.0e9f;
+    }
+
+    logProcessing("renderF200Scene: %s, %dx%d baseline=%+.2f EV peak=%.2f (%.2f EV over white) "
+                  "blended=%zu replaced=%zu EXR mode=0x%x, %lld ms",
+                  mergeModeName(developed.mode), scene->width, scene->height, capture.baselineEv,
+                  developed.peak, std::log2(developed.peak), developed.blendedSites,
+                  developed.replacedSites, capture.jpeg.exrMode,
+                  static_cast<long long>(totalClock.elapsed()));
+    sceneOut = std::move(scene);
+    return true;
+}
+
+bool SuperCCDProcessor::markSensorDefect(const QString &inputPath,
+                                         const ConversionSettings &settings,
+                                         double x,
+                                         double y,
+                                         QString &message)
+{
+    using namespace superccd::f200exr;
+    if (!isF200ExrRaw(inputPath)) {
+        message = QStringLiteral("Dead pixels can only be marked on FinePix F200EXR files.");
+        return false;
+    }
+    if (!m_baseScene.scene || m_baseScene.path != inputPath || !ensureF200Capture(inputPath, message)) {
+        if (message.isEmpty()) {
+            message = QStringLiteral("Render the preview first.");
+        }
+        return false;
+    }
+    // Back to the develop's own grid (before rotation).
+    const int width = m_baseScene.scene->width;
+    const int height = m_baseScene.scene->height;
+    const int turns = ((settings.previewRotation / 90) % 4 + 4) % 4;
+    double u = x;
+    double v = y;
+    if (turns == 1) {
+        u = y;
+        v = height - 1 - x;
+    } else if (turns == 2) {
+        u = width - 1 - x;
+        v = height - 1 - y;
+    } else if (turns == 3) {
+        u = width - 1 - y;
+        v = x;
+    }
+    // The two-set merge is sqrt(2) larger than the CFA; one set and EXR DR are on it.
+    const double scale = width > kCfaWidth + 8 ? 1.41421356237309515 : 1.0;
+    Photosite found;
+    if (!findDefectNear(*m_f200Capture, v / scale, u / scale, found)) {
+        message = QStringLiteral("No photosite stands out there. Zoom in and click right on the dot.");
+        return false;
+    }
+    const QString key = defectMapKey(*m_f200Capture);
+    std::vector<Photosite> map = loadDefectMap(key);
+    if (std::find(map.begin(), map.end(), found) != map.end()) {
+        message = QStringLiteral("That photosite is already in the map of %1.").arg(key);
+        return false;
+    }
+    map.push_back(found);
+    if (!saveDefectMap(key, map)) {
+        message = QStringLiteral("Could not save the dead pixel map of %1.").arg(key);
+        return false;
+    }
+    ++m_defectMapRevision;
+    message = QStringLiteral("Marked photosite %1/%2 of the %3 set for %4 (%5 in its map).")
+                  .arg(found.row)
+                  .arg(found.col)
+                  .arg(found.set == 0 ? QStringLiteral(".RAW") : QStringLiteral(".AM"))
+                  .arg(key)
+                  .arg(map.size());
+    return true;
+}
+
+bool SuperCCDProcessor::learnSensorDefects(const QStringList &paths, QString &message)
+{
+    using namespace superccd::f200exr;
+    struct Camera {
+        std::vector<std::vector<Photosite>> shots[2]; // Per pixel set: the shots that have it
+    };
+    std::map<QString, Camera> cameras;
+    for (const QString &path : paths) {
+        if (!isF200ExrRaw(path)) {
+            continue;
+        }
+        Capture capture;
+        QString error;
+        if (!loadCapture(path, capture, error)) {
+            continue;
+        }
+        Camera &camera = cameras[defectMapKey(capture)];
+        const std::vector<Photosite> found = detectCaptureDefects(capture);
+        for (int set = 0; set < (capture.hasMain ? 2 : 1); ++set) {
+            std::vector<Photosite> ofSet;
+            std::copy_if(found.begin(), found.end(), std::back_inserter(ofSet),
+                         [set](const Photosite &p) { return p.set == set; });
+            camera.shots[set].push_back(std::move(ofSet));
+        }
+    }
+    if (cameras.empty()) {
+        message = QStringLiteral("No FinePix F200EXR files to learn from.");
+        return false;
+    }
+    QStringList report;
+    bool changed = false;
+    for (const auto &[key, camera] : cameras) {
+        const int shots = static_cast<int>(camera.shots[0].size());
+        if (shots < 3) {
+            report << QStringLiteral("%1: %2 shot(s), at least 3 needed").arg(key).arg(shots);
+            continue;
+        }
+        std::vector<Photosite> map = loadDefectMap(key);
+        int added = 0;
+        for (int set = 0; set < 2; ++set) {
+            const int count = static_cast<int>(camera.shots[set].size());
+            if (count < 3) {
+                continue;
+            }
+            for (const Photosite &p : recurringDefects(camera.shots[set], std::max(3, (count + 4) / 5))) {
+                if (std::find(map.begin(), map.end(), p) == map.end()) {
+                    map.push_back(p);
+                    ++added;
+                }
+            }
+        }
+        if (added > 0) {
+            if (!saveDefectMap(key, map)) {
+                report << QStringLiteral("%1: could not save the map").arg(key);
+                continue;
+            }
+            changed = true;
+        }
+        report << QStringLiteral("%1: %2 new from %3 shots, %4 in the map").arg(key).arg(added).arg(shots).arg(map.size());
+    }
+    if (changed) {
+        ++m_defectMapRevision;
+    }
+    message = report.join(QStringLiteral("; "));
+    return changed;
+}
+
+bool SuperCCDProcessor::clearSensorDefects(const QString &inputPath, QString &message)
+{
+    using namespace superccd::f200exr;
+    if (!isF200ExrRaw(inputPath) || !ensureF200Capture(inputPath, message)) {
+        if (message.isEmpty()) {
+            message = QStringLiteral("Not a FinePix F200EXR file.");
+        }
+        return false;
+    }
+    const QString key = defectMapKey(*m_f200Capture);
+    if (!saveDefectMap(key, {})) {
+        message = QStringLiteral("Could not remove the dead pixel map of %1.").arg(key);
+        return false;
+    }
+    ++m_defectMapRevision;
+    message = QStringLiteral("Dead pixel map of %1 cleared.").arg(key);
+    return true;
+}
+
+SuperCCDProcessor::ControlRelevance SuperCCDProcessor::controlRelevance(const QString &inputPath,
+                                                                         const ConversionSettings &settings)
+{
+    ControlRelevance relevance;
+    if (!isF200ExrRaw(inputPath)) {
+        return relevance;
+    }
+    relevance.rNoiseReduction = false;
+    relevance.previewMethod = false;
+    relevance.planeExport = false;
+    relevance.sensorDefects = true;
+    QString error;
+    // Only EXR DR merges two exposures; one set, the 12 MP merge and EXR SN have
+    // no transition.
+    relevance.transition = ensureF200Capture(inputPath, error) &&
+        superccd::f200exr::chooseMergeMode(*m_f200Capture, settings.f200UseBothSets) ==
+            superccd::f200exr::MergeMode::DynamicRange;
+    return relevance;
+}
+
+int SuperCCDProcessor::sensorDefectCount(const QString &inputPath)
+{
+    using namespace superccd::f200exr;
+    QString error;
+    if (!isF200ExrRaw(inputPath) || !ensureF200Capture(inputPath, error)) {
+        return -1;
+    }
+    return static_cast<int>(loadDefectMap(defectMapKey(*m_f200Capture)).size());
+}
+
+bool SuperCCDProcessor::processF200(const QString &inputPath,
+                                    const QString &outputPath,
+                                    const ConversionSettings &settings,
+                                    QString &error)
+{
+    using namespace superccd::f200exr;
+    if (!ensureF200Capture(inputPath, error)) {
+        return false;
+    }
+    const Capture &capture = *m_f200Capture;
+    const DevelopOptions options = f200DevelopOptions(settings, capture);
+    if (chooseMergeMode(capture, options.useBothSets) == MergeMode::DynamicRange) {
+        // EXR DR: the highlight-merged CFA, scaled into 16 bits like the S3 S+R
+        // DNG. BaselineExposure puts .RAW white back where the camera had it.
+        std::vector<float> merged;
+        DevelopResult stats;
+        mergeDynamicRangeCfa(capture, options, merged, stats);
+        const double outputRange = std::max(stats.peak, 1.0);
+        std::vector<uint16_t> codes;
+        quantizeMerged(merged, outputRange, codes);
+        SuperCCDMetadata metadata = capture.metadata;
+        metadata.blackLevels = {0.0, 0.0, 0.0, 0.0};
+        metadata.whiteLevel = 65535;
+        metadata.baselineExposure = capture.baselineEv + std::log2(outputRange);
+        metadata.hasBaselineExposure = true;
+        logProcessing("F200EXR DR DNG: peak=%.3f (%.2f EV over .RAW white) blended=%zu replaced=%zu",
+                      stats.peak, std::log2(outputRange), stats.blendedSites, stats.replacedSites);
+        return DngWriter::writeDng(outputPath, codes, kCfaWidth, kCfaHeight, 16, metadata, error);
+    }
+    // A plain Bayer DNG of the .RAW set. A CFA DNG cannot describe the
+    // 45-degree two-set lattice; the 12 MP merge goes out as a preview export.
+    // The S200EXR matrix gives Fuji colour, and BaselineExposure opens it at the
+    // brightness of the camera JPEG.
+    std::vector<uint16_t> cfa;
+    extractCfa(capture, cfa);
+    return DngWriter::writeDng(outputPath, cfa, kCfaWidth, kCfaHeight, 16,
+                               capture.metadata, error);
+}
+
+bool SuperCCDProcessor::exportRaf(const QString &inputPath,
+                                  const QString &outputPath,
+                                  QString &error)
+{
+    if (!isF200ExrRaw(inputPath)) {
+        error = QStringLiteral("RAF export is only available for F200EXR RAW files.");
+        return false;
+    }
+    if (!ensureF200Capture(inputPath, error)) {
+        return false;
+    }
+    return superccd::f200exr::writeRaf(*m_f200Capture, outputPath, error);
 }
 
 bool SuperCCDProcessor::ensure6MPCache(const QString &inputPath,

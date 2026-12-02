@@ -16,6 +16,7 @@
 /*.log
 /processing.log
 /last_error.log
+/Testing/
 
 # Qt Creator
 *.pro.user*

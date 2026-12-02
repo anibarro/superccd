@@ -115,6 +115,16 @@ bool estimateNeutralWhiteBalance(const SceneImage &scene,
                                  double &kelvin,
                                  double &tint);
 
+// Linear Rec.709 RGB from white-balanced camera RGB, as the renderer converts
+// before its tone curve (a balanced neutral stays neutral).
+std::array<double, 9> rec709FromBalancedCamera(const std::array<double, 9> &xyzToCam);
+
+// The scene color (linear Rec.709, exposure as shot) that the renderer, with
+// every develop setting at its default, shows as the given display color (linear
+// Rec.709). Inverts its chroma boost and its tone curve on each channel; local
+// tone adjustments are left out, so it holds for flat areas.
+std::array<double, 3> sceneFromDisplay(const std::array<double, 3> &display);
+
 // Rotates clockwise by 90, 180 or 270 degrees.
 void rotateScene(SceneImage &scene, int degrees);
 

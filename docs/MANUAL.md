@@ -2,7 +2,7 @@
 
 ## Purpose
 
-This application converts Fujifilm FinePix S3 Pro `RAF` files into `DNG` files based on a merged `S/R` Super CCD workflow.
+This application converts Fujifilm FinePix S3 Pro and S5 Pro `RAF` files into `DNG` files based on a merged `S/R` Super CCD workflow. It also opens FinePix F200EXR `RAW` files written by a patched firmware (experimental, see [F200EXR Files](#f200exr-files)).
 
 The intended final output is the merged file:
 
@@ -25,13 +25,18 @@ The `_s_pixels.dng` and `_r_pixels.dng` files are diagnostic companions and are 
 
 ## File List
 
-Each RAF entry shows:
+Each entry shows:
 
-- embedded thumbnail, when available
+- embedded thumbnail, when available, turned upright for portrait photos
 - file name
-- camera model
+- camera model, and for F200EXR files the film simulation (Provia, Velvia,
+  Astia, B&W...)
 - ISO, shutter speed, and aperture
 - focal length and lens model, when available
+- for F200EXR files, the shooting mode (Manual, Program AE, EXR DR...) and the DR
+  setting: always for EXR DR shots, where it is shown with the ISO (for example
+  `EXR DR  DR400 (auto)  ISO 100`), and in other modes when it is above DR100.
+  `(auto)` means the camera chose the setting.
 
 Available actions:
 
@@ -177,18 +182,56 @@ It eases off in the two places where it would mostly raise noise: the deep shado
 and highlights that come from the noisier `R` photosites. Midtone texture is sharpened
 at full strength.
 
+`Noise (luma)` reduces grain and `Noise (color)` removes color noise and color
+blotches. Both work from the noise measured on each shot, so the same value suits
+every ISO, exposure push and brightness: 50 is the statistically best strength and
+100 filters twice as hard. Below 50, `Noise (luma)` leaves a weaker copy of the
+camera's own fine grain, so smooth areas such as skies stay even. At 0 nothing is
+filtered, which is the default. They apply to both preview methods and to preview
+exports, not to the DNG. Changing them reuses the develop, so only the filter runs
+again (about 1 s for an S3/S5 Pro file, 2 s for a 12 MP F200EXR file). See
+[Noise Reduction](../README.md#noise-reduction) in the README for how it works.
+
 ### Correct isolated light/dark pixels
 
 Corrects only strongly isolated light or dark pixels. Other pixels stay unchanged. It
 affects the live preview and preview exports, but not the DNG.
 
+### Remove dead pixels (F200EXR)
+
+On by default. Replaces dead and hot photosites of FinePix F200EXR files from
+their same-colour neighbours before demosaicing, in both pixel sets, so they do
+not turn into colored dots. Two sources are used:
+
+- the **dead pixel map** of the camera body (identified by the serial number the
+  camera writes into the JPEG), saved by the app and applied to every shot of
+  that camera
+- clear cases found on the shot itself: a single photosite far brighter than all
+  its neighbours while the photosites around it show nothing
+
+Building the map:
+
+- **Find in listed files** looks at every listed F200EXR file and adds the
+  photosites that read high in several of them (at least 3, and a fifth of that
+  camera's shots). Sensor defects sit at the same place in every shot; bright
+  detail does not. A few dozen shots are enough.
+- **Mark dead pixel**, then click on a dot in the preview (zoom in to 100% or
+  more), adds the photosite there. Use it for dots the other two miss, such as
+  dark (dead) photosites or ones on a hard edge.
+- **Clear map** removes the map of the current file's camera.
+
+The maps are JSON files in the app data folder (`sensor-defects`), one per camera
+body, and can be edited or copied to another computer. Plain DNGs keep the raw
+data as recorded; EXR DR DNGs are repaired.
+
 ### Preview Rotation
 
-Rotates the preview display for orientation checking.
+Rotates the preview.
 
 - Normal, Rotate 90 CW, Rotate 180, Rotate 90 CCW
-- does not affect export
-- useful for checking image orientation before opening in RawTherapee
+- set automatically from the orientation the camera recorded when a photo is
+  selected, so portrait photos open upright; choose another value to override it
+- applies to the preview and preview exports, not to the DNG
 
 ### Preview Method
 
@@ -212,7 +255,27 @@ Controls the displayed preview scale.
 
 ### Drag and Drop
 
-You can drag RAF files directly onto the file list to add them. The application accepts `.raf` files dropped anywhere on the list area.
+You can drag files directly onto the file list to add them. The application accepts `.raf` files, and F200EXR `.raw` and `.am` files, dropped anywhere on the list area.
+
+## F200EXR Files
+
+FinePix F200EXR `RAW` files (and the `.AM` file of the second pixel set, when the
+firmware writes one) are added like RAF files. The camera JPEG of the same shot is
+found automatically and supplies the EXIF, the white balance and the exposure.
+Depending on the shot, the two pixel sets are combined into a 12 MP image, or the
+second set extends the highlights of EXR DR shots using the Transition Settings
+sliders.
+
+- `Convert` writes a Bayer DNG of the `.RAW` set. Use `Export Preview` to keep the
+  12 MP result.
+- `Export RAF` saves the selected file as a RAF in the FinePix S200EXR format, with
+  the camera JPEG as its preview. `Export All RAF` does this for every listed
+  F200EXR file. These RAFs open in Lightroom, RawTherapee and this app.
+- Controls that do nothing for the selected file, such as the S/R merge sliders
+  outside EXR DR, are disabled.
+
+See [FinePix F200EXR RAW Files](../README.md#finepix-f200exr-raw-files-experimental)
+in the README for the details and limitations.
 
 ## Exposure Tools
 
@@ -347,12 +410,6 @@ times the noise of `S`, so recovered highlights are grainy at high ISO. At 0 not
 filtered, which is the default. Higher values give cleaner, softer highlights. It only
 touches pixels where `R` is used, and it also applies to the DNG.
 
-### Chroma noise reduction
-
-Smooths color noise in noisy areas, meaning shadows and, at high ISO, `R` highlights.
-Clean detail keeps its color. At 0 nothing is filtered, which is the default. It only
-affects the `Amaze debayer` preview and its exports, not the DNG.
-
 ### Smoothness
 
 Eases the shape of the merge inside the transition width.
@@ -486,7 +543,7 @@ According to RawPedia, dynamic rules are evaluated from top to bottom, all match
 
 ## Known Limitations
 
-- The application is specialized for Fujifilm S3 Pro RAF files.
+- The application is specialized for Fujifilm S3 Pro and S5 Pro RAF files. F200EXR support is experimental.
 - The GUI preview is approximate and optimized for interaction, so it can show more visible banding and lower apparent quality than the final `JPEG` or `TIFF` export.
 - The repository still contains experimental code paths that are not part of the recommended workflow.
 
@@ -543,7 +600,7 @@ The S3 Pro captures images in a rotated orientation internally. The exported DNG
 
 ### Can I use files from other cameras?
 
-No. This application is specifically designed for Fujifilm FinePix S3 Pro RAF files. Files from other cameras will not work.
+Only from the Fujifilm FinePix S3 Pro and S5 Pro, and, experimentally, the RAW files of a FinePix F200EXR with a patched firmware (RAFs from a FinePix S200EXR also open). Files from other cameras will not work.
 
 ### Where are my saved settings stored?
 

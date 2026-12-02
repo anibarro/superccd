@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(superccd2dng VERSION 2.0.1 LANGUAGES CXX)
+project(superccd2dng VERSION 2.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -88,10 +88,12 @@ set(SOURCES
     src/PreviewImageProcessing.cpp
     src/PreviewPixelCorrection.cpp
     src/SceneRender.cpp
+    src/SceneDenoise.cpp
     src/SrMerge.cpp
     src/TransitionCurveWidget.cpp
     src/CfaPlaneAlignment.cpp
     src/SuperCCDProcessor.cpp
+    src/F200ExrRaw.cpp
     src/DngWriter.cpp
     src/HistogramWidget.cpp
     src/WaveformWidget.cpp

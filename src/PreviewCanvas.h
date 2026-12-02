@@ -20,6 +20,11 @@ public:
     void hideWhiteBalancePicker();
     void resizeWhiteBalancePicker(int wheelDelta);
     QRect whiteBalancePickerSourceRect() const;
+    // Scene pixel under a canvas position.
+    QPointF scenePosition(const QPointF &canvasPosition) const
+    {
+        return m_zoom > 0.0 ? canvasPosition / m_zoom : QPointF();
+    }
 
 protected:
     void paintEvent(QPaintEvent *event) override;
