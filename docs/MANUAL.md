@@ -42,6 +42,7 @@ Available actions:
 
 - `Add RAF Files...`
 - `Remove Selected`
+- `Remove All`
 
 `Convert` operates on the file that is currently being previewed, not merely the last selected row.
 
@@ -166,6 +167,10 @@ channels fade toward neutral. Colors below their ceilings are real data and stay
 they are, however bright. The controls update live and do not re-run the merge.
 
 - `Rebuild saturated highlights`: turn it off to see what the sensor recorded.
+
+For F200EXR files these controls are disabled: clipped photosites are rebuilt from
+the colours that did not clip while the raw data is developed, before the demosaic,
+so a sunset that clipped red and green keeps the shape and colour that blue recorded.
 - `Threshold`: how close to the ceiling, in percent, the repair begins. Lower it if
   pink edges remain, which can happen on frames where no ceiling could be measured.
   Raise it if bright colors near the ceiling lose saturation.
@@ -186,8 +191,8 @@ at full strength.
 blotches. Both work from the noise measured on each shot, so the same value suits
 every ISO, exposure push and brightness: 50 is the statistically best strength and
 100 filters twice as hard. Below 50, `Noise (luma)` leaves a weaker copy of the
-camera's own fine grain, so smooth areas such as skies stay even. At 0 nothing is
-filtered, which is the default. They apply to both preview methods and to preview
+camera's own fine grain, so smooth areas such as skies stay even. `Noise (color)`
+works the same way below 75. At 0 nothing is filtered. Both default to 50. They apply to both preview methods and to preview
 exports, not to the DNG. Changing them reuses the develop, so only the filter runs
 again (about 1 s for an S3/S5 Pro file, 2 s for a 12 MP F200EXR file). See
 [Noise Reduction](../README.md#noise-reduction) in the README for how it works.
@@ -250,6 +255,7 @@ preview exports; it does not change the `6MP Raw CFA DNG` conversion.
 Controls the displayed preview scale.
 
 - wheel zoom is supported
+- double-click switches between fitting the window and 100%, keeping the clicked point under the pointer
 - drag with left mouse button to pan
 - zoom keeps the viewport center stable
 

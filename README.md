@@ -91,7 +91,7 @@ Preview export is not just a debugging feature. The application develops the ima
 
 ## Noise Reduction
 
-**Noise (luma)** and **Noise (color)** (Detail group, 0-100, default 0) filter the
+**Noise (luma)** and **Noise (color)** (Detail group, 0-100, default 50) filter the
 developed linear scene before it is rendered, for every camera and both preview
 methods. The DNG is not touched. Code: [src/SceneDenoise.cpp](src/SceneDenoise.cpp).
 
@@ -125,6 +125,13 @@ How it works:
   pattern, and only a quarter of that is put back. At 30 the grain left in a sky is
   about the same as before, but even, and edges and fine texture are unchanged,
   since in detailed areas the filter removes little to begin with.
+- **Colour is never filtered below 75.** At the best strength, colour noise peaks
+  that pass for structure survive as a woven pattern of short horizontal and
+  vertical streaks on flat areas (a dusk sea at ISO 400 shows it plainly). Lower
+  settings filter at 75 and put part of the removed colour noise back as fine grain.
+- **Rebuilt highlights are not measured.** Highlights rebuilt from other channels
+  are smooth and would pass for the flattest blocks of all, making the whole
+  picture read clean, so they are left out of the measurement.
 
 Measured on synthetic shots: the clean ISO 100 F200EXR frame DSCF4163 goes through
 the real F200EXR develop with and without raw noise (the camera's ISO 400 read and

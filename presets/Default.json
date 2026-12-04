@@ -1,5 +1,5 @@
 {
-    "chromaNoiseReduction": 0,
+    "chromaNoiseReduction": 0.5,
     "correctPreviewOutliers": false,
     "developBlacks": 0,
     "developContrast": 0,
@@ -16,11 +16,11 @@
     "developTint": 0,
     "developVibrance": 0,
     "developWhites": 0,
-    "lumaNoiseReduction": 0,
+    "lumaNoiseReduction": 0.5,
     "rLumaNoiseReduction": 0,
     "removeDefects": true,
     "rTransitionDelay": 0.2,
     "rTransitionSmoothness": 0.5,
     "rTransitionStart": 0.9,
-    "version": "2.1.0"
+    "version": "2.2.0"
 }

@@ -1,3 +1,16 @@
+superccd2dng (2.2.0) stable; urgency=low
+
+  * Rebuild clipped F200EXR highlights from the raw photosites before the
+    demosaic, so sunsets and bright skies keep their colour
+  * Leave rebuilt highlights out of the noise measurement
+  * Filter colour noise at a minimum strength that removes the woven streak
+    pattern on flat areas, putting grain back for lower settings
+  * Default Noise (luma) and Noise (color) to 50
+  * Double-click the preview to switch between fit and 100%
+  * Add a Remove All button to the file list
+
+ -- Eduardo Anibarro <anibarro@example.com>  Fri, 04 Dec 2026 12:00:00 +0100
+
 superccd2dng (2.1.0) stable; urgency=low
 
   * Add experimental FinePix F200EXR support: RAW and .AM files, the 12 MP

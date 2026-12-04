@@ -27,7 +27,10 @@ struct NoiseReductionReport {
 };
 
 // luminance and chroma are 0..1 (0 leaves that part untouched, 0.5 is the
-// statistically best setting, 1.0 filters twice as hard).
+// statistically best setting, 1.0 filters twice as hard). Below 0.5 for
+// luminance, and below 0.75 for colour, the filter runs at that floor and puts
+// part of the removed noise back as fine grain, so low settings never leave the
+// worm-like patterns of a filter that is too weak.
 void reduceSceneNoise(SceneImage &scene,
                       double luminance,
                       double chroma,

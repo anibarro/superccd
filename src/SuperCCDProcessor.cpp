@@ -3134,6 +3134,7 @@ bool SuperCCDProcessor::renderBaseScene(const QString &inputPath,
         scene->channelCeiling[color] = static_cast<float>(
             (cache.calibration.rClip[color] * cache.calibration.gain[color] +
              cache.calibration.intercept[color]) / white);
+        scene->recordedCeiling[color] = scene->channelCeiling[color];
     }
 
     logProcessing("renderScene: %dx%d headroom=%.2f EV blended=%zu replaced=%zu",
@@ -3258,6 +3259,7 @@ bool SuperCCDProcessor::renderF200BaseScene(const QString &inputPath,
     for (size_t channel = 0; channel < 3; ++channel) {
         scene->asShotMul[channel] = metadata.asShotNeutral[1] / metadata.asShotNeutral[channel];
         scene->channelCeiling[channel] = static_cast<float>(developed.ceiling[channel] * gain);
+        scene->recordedCeiling[channel] = static_cast<float>(developed.recorded[channel] * gain);
     }
 
     // Noise: read noise from the masked columns; shot noise for a small-pixel
@@ -3446,6 +3448,7 @@ SuperCCDProcessor::ControlRelevance SuperCCDProcessor::controlRelevance(const QS
     relevance.previewMethod = false;
     relevance.planeExport = false;
     relevance.sensorDefects = true;
+    relevance.highlightReconstruction = false;
     QString error;
     // Only EXR DR merges two exposures; one set, the 12 MP merge and EXR SN have
     // no transition.

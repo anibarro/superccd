@@ -479,6 +479,7 @@ MainWindow::MainWindow(QWidget *parent)
 
     QPushButton *addFilesButton = new QPushButton(tr("Add RAF Files..."), this);
     QPushButton *removeFilesButton = new QPushButton(tr("Remove Selected"), this);
+    QPushButton *removeAllFilesButton = new QPushButton(tr("Remove All"), this);
     QPushButton *selectFolderButton = new QPushButton(tr("Select"), this);
     QLabel *warmupNoteLabel = new QLabel(
         tr("Note: the first preview or conversion for a RAF file is slower because the app has to decode and cache the raw data."),
@@ -512,7 +513,7 @@ MainWindow::MainWindow(QWidget *parent)
            "noise. 0 = off. Stronger settings smooth recovered highlights more, and it "
            "also applies to the DNG."));
     m_chromaNoiseReductionSlider->setRange(0, 100);
-    m_chromaNoiseReductionSlider->setValue(0);
+    m_chromaNoiseReductionSlider->setValue(50);
     m_chromaNoiseReductionSlider->setToolTip(
         tr("Removes color noise and color blotches. The noise is measured on each shot, "
            "so the same setting suits every ISO and brightness. 50 is the statistically "
@@ -603,7 +604,7 @@ MainWindow::MainWindow(QWidget *parent)
     m_rLumaNoiseReductionSpinBox->setValue(0);
     m_rLumaNoiseReductionSpinBox->setSingleStep(1);
     m_chromaNoiseReductionSpinBox->setRange(0, 100);
-    m_chromaNoiseReductionSpinBox->setValue(0);
+    m_chromaNoiseReductionSpinBox->setValue(50);
     m_chromaNoiseReductionSpinBox->setSingleStep(1);
 
     // Zoom spinbox: 5% to 400%
@@ -627,6 +628,7 @@ MainWindow::MainWindow(QWidget *parent)
     QHBoxLayout *fileButtonsLayout = new QHBoxLayout;
     fileButtonsLayout->addWidget(addFilesButton);
     fileButtonsLayout->addWidget(removeFilesButton);
+    fileButtonsLayout->addWidget(removeAllFilesButton);
     fileButtonsLayout->addStretch();
 
     QHBoxLayout *convertButtonsLayout = new QHBoxLayout;
@@ -845,9 +847,10 @@ MainWindow::MainWindow(QWidget *parent)
     QVBoxLayout *highlightLayout = addDevelopGroup(tr("Highlight reconstruction"));
     m_reconstructCheckBox = new QCheckBox(tr("Rebuild saturated highlights"), this);
     m_reconstructCheckBox->setChecked(true);
-    m_reconstructCheckBox->setToolTip(
+    m_reconstructToolTip =
         tr("Where even the R photosites saturated, rebuilds the capped channels from "
-           "the others. Turn it off to see what the sensor recorded."));
+           "the others. Turn it off to see what the sensor recorded.");
+    m_reconstructCheckBox->setToolTip(m_reconstructToolTip);
     highlightLayout->addWidget(m_reconstructCheckBox);
     connect(m_reconstructCheckBox, &QCheckBox::toggled, this, [this](bool) {
         onDevelopChanged();
@@ -875,7 +878,7 @@ MainWindow::MainWindow(QWidget *parent)
     // (the develop itself is reused; only the filter runs).
     m_lumaNoiseReductionSlider = new QSlider(Qt::Horizontal, this);
     m_lumaNoiseReductionSlider->setRange(0, 100);
-    m_lumaNoiseReductionSlider->setValue(0);
+    m_lumaNoiseReductionSlider->setValue(50);
     m_lumaNoiseReductionSlider->setToolTip(
         tr("Reduces luminance grain while keeping texture and edges. The noise is "
            "measured on each shot, so the same setting suits every ISO and brightness. "
@@ -883,7 +886,7 @@ MainWindow::MainWindow(QWidget *parent)
            "0 = off. Applies to the preview and its exports, not the DNG."));
     m_lumaNoiseReductionSpinBox = new QSpinBox(this);
     m_lumaNoiseReductionSpinBox->setRange(0, 100);
-    m_lumaNoiseReductionSpinBox->setValue(0);
+    m_lumaNoiseReductionSpinBox->setValue(50);
     m_lumaNoiseReductionSpinBox->setSingleStep(1);
     const auto addNoiseRow = [&](const QString &label, QSlider *slider, QSpinBox *spinBox) {
         QHBoxLayout *row = new QHBoxLayout;
@@ -1008,6 +1011,7 @@ MainWindow::MainWindow(QWidget *parent)
 
     connect(addFilesButton, &QPushButton::clicked, this, &MainWindow::onAddFiles);
     connect(removeFilesButton, &QPushButton::clicked, this, &MainWindow::onRemoveSelectedFiles);
+    connect(removeAllFilesButton, &QPushButton::clicked, this, &MainWindow::onRemoveAllFiles);
     connect(selectFolderButton, &QPushButton::clicked, this, &MainWindow::onSelectOutputFolder);
     connect(m_convertCurrentButton, &QPushButton::clicked, this, &MainWindow::onConvertCurrent);
     connect(m_convertAllButton, &QPushButton::clicked, this, &MainWindow::onConvertAll);
@@ -1366,6 +1370,16 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
             }
             break;
         }
+        case QEvent::MouseButtonDblClick: {
+            QMouseEvent *mouseEvent = static_cast<QMouseEvent *>(event);
+            if (mouseEvent->button() != Qt::LeftButton) {
+                break;
+            }
+            if (!pickerActive && !m_markDefectButton->isChecked()) {
+                togglePreviewFitZoom(previewCanvasPosition(watched, mouseEvent->position()));
+            }
+            return true;
+        }
         case QEvent::Wheel: {
             QWheelEvent *wheelEvent = static_cast<QWheelEvent *>(event);
             const int delta = wheelEvent->angleDelta().y();
@@ -1610,17 +1624,32 @@ void MainWindow::onRemoveSelectedFiles()
     }
 
     if (m_fileList->count() == 0) {
-        m_scene.reset();
-        m_scopeScene.reset();
-        m_adjustedDisplayImage = QImage();
-        m_exposureScopeTimer->stop();
-        m_previewLabel->clearScene();
-        m_previewLabel->clear();
-        m_previewLabel->setText(tr("Preview not generated."));
-        m_previewLabel->unsetCursor();
-        m_previewWindow->setWindowTitle(tr("Preview"));
-        m_exposureToolsWindow->setSourceImage(QImage(), QRect());
+        clearPreviewForEmptyList();
     }
+}
+
+void MainWindow::onRemoveAllFiles()
+{
+    if (m_fileList->count() == 0) {
+        return;
+    }
+
+    m_fileList->clear();
+    clearPreviewForEmptyList();
+}
+
+void MainWindow::clearPreviewForEmptyList()
+{
+    m_scene.reset();
+    m_scopeScene.reset();
+    m_adjustedDisplayImage = QImage();
+    m_exposureScopeTimer->stop();
+    m_previewLabel->clearScene();
+    m_previewLabel->clear();
+    m_previewLabel->setText(tr("Preview not generated."));
+    m_previewLabel->unsetCursor();
+    m_previewWindow->setWindowTitle(tr("Preview"));
+    m_exposureToolsWindow->setSourceImage(QImage(), QRect());
 }
 
 void MainWindow::onSelectOutputFolder()
@@ -2308,6 +2337,19 @@ void MainWindow::updateImageControls()
     m_rLumaNoiseReductionSpinBox->setEnabled(enable && relevance.rNoiseReduction);
     m_exportPlaneImagesCheckBox->setEnabled(enable && relevance.planeExport);
     m_removeDefectsCheckBox->setEnabled(enable && relevance.sensorDefects);
+    const QString noReconstruction = relevance.highlightReconstruction
+        ? QString()
+        : tr("Not used for this image: FinePix F200EXR highlights are rebuilt from the raw "
+             "photosites while the image is developed.");
+    m_reconstructCheckBox->setEnabled(enable && relevance.highlightReconstruction);
+    m_reconstructCheckBox->setToolTip(relevance.highlightReconstruction
+                                          ? m_reconstructToolTip
+                                          : noReconstruction);
+    for (Develop id : {Develop::ReconstructThreshold, Develop::ReconstructNeutralize}) {
+        const DevelopControl &control = developControl(id);
+        control.slider->setEnabled(enable && relevance.highlightReconstruction);
+        control.spinBox->setEnabled(enable && relevance.highlightReconstruction);
+    }
 }
 
 void MainWindow::onWhiteBalancePickerToggled(bool enabled)
@@ -2417,6 +2459,32 @@ QPointF MainWindow::previewCanvasPosition(
     return m_previewLabel->mapFrom(
         m_previewScrollArea->viewport(),
         position.toPoint());
+}
+
+void MainWindow::togglePreviewFitZoom(const QPointF &canvasPosition)
+{
+    if (!m_scene || m_scene->width <= 0 || m_scene->height <= 0) {
+        return;
+    }
+    constexpr int kActualSize = 100;
+    QWidget *viewport = m_previewScrollArea->viewport();
+    if (m_previewZoomSlider->value() != kActualSize) {
+        const QPointF scenePoint = m_previewLabel->scenePosition(canvasPosition);
+        const QPoint pointer = m_previewLabel->mapTo(viewport, canvasPosition.toPoint());
+        m_previewZoomSlider->setValue(kActualSize);
+        m_previewScrollArea->horizontalScrollBar()->setValue(
+            static_cast<int>(std::lround(scenePoint.x() - pointer.x())));
+        m_previewScrollArea->verticalScrollBar()->setValue(
+            static_cast<int>(std::lround(scenePoint.y() - pointer.y())));
+        return;
+    }
+    // The whole viewport, as it is without scroll bars.
+    const QSize available = m_previewScrollArea->maximumViewportSize();
+    const double fit = std::min(static_cast<double>(available.width()) / m_scene->width,
+                                static_cast<double>(available.height()) / m_scene->height);
+    m_previewZoomSlider->setValue(std::clamp(static_cast<int>(std::floor(fit * 100.0)),
+                                             m_previewZoomSlider->minimum(),
+                                             m_previewZoomSlider->maximum()));
 }
 
 bool MainWindow::hasCurrentPreview() const
@@ -2552,6 +2620,8 @@ void MainWindow::loadPreset(const QString &name)
         defaults.rTransitionDelay = kDefaultMergeWidth;
         defaults.rTransitionSmoothness = 0.5;
         defaults.rLumaNoiseReduction = 0.0;
+        defaults.lumaNoiseReduction = 0.5;
+        defaults.chromaNoiseReduction = 0.5;
         defaults.correctPreviewOutliers = false;
         applyParameterSettings(defaults);
         m_previewZoomSlider->setValue(kDefaultPreviewZoomSliderValue);
@@ -2586,8 +2656,8 @@ void MainWindow::applyJsonPreset(const QJsonObject &presetData)
     settings.rTransitionDelay = presetData.value(QStringLiteral("rTransitionDelay")).toDouble(kDefaultMergeWidth);
     settings.rTransitionSmoothness = presetData.value(QStringLiteral("rTransitionSmoothness")).toDouble(0.5);
     settings.rLumaNoiseReduction = presetData.value(QStringLiteral("rLumaNoiseReduction")).toDouble(0.0);
-    settings.chromaNoiseReduction = presetData.value(QStringLiteral("chromaNoiseReduction")).toDouble(0.0);
-    settings.lumaNoiseReduction = presetData.value(QStringLiteral("lumaNoiseReduction")).toDouble(0.0);
+    settings.chromaNoiseReduction = presetData.value(QStringLiteral("chromaNoiseReduction")).toDouble(0.5);
+    settings.lumaNoiseReduction = presetData.value(QStringLiteral("lumaNoiseReduction")).toDouble(0.5);
     settings.removeDefects = presetData.value(QStringLiteral("removeDefects")).toBool(true);
     settings.correctPreviewOutliers = presetData.value(QStringLiteral("correctPreviewOutliers")).toBool(false);
     applyParameterSettings(settings);

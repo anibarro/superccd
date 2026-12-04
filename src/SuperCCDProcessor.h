@@ -155,6 +155,9 @@ public:
         bool previewMethod = true;   // Reconstruction / AMaZE choice (S3/S5 Pro)
         bool planeExport = true;     // S and R plane images (S3/S5 Pro)
         bool sensorDefects = false;  // Dead pixel removal and map (F200EXR)
+        // The renderer's rebuild of saturated highlights. F200EXR files rebuild
+        // them in the develop, from the raw photosites, so it has nothing to do.
+        bool highlightReconstruction = true;
     };
     // For an F200EXR file this loads the shot (cached) to know its merge mode.
     ControlRelevance controlRelevance(const QString &inputPath, const ConversionSettings &settings);

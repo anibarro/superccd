@@ -1011,13 +1011,23 @@ double referenceRange(const Capture &capture)
     return kWhiteLevel - 0.25 * (capture.black[0] + capture.black[1] + capture.black[2] + capture.black[3]);
 }
 
+// rawClipped, when given, flags the photosites at the raw white level. That is
+// the one place clipping is exact: the parity gains here and the green
+// equilibration after spread a clipped green over 0.994 to 1.007.
 std::vector<float> normalizedCfa(const std::vector<uint16_t> &samples,
                                  const std::array<double, 4> &dumpBlack,
                                  const std::array<double, 4> &gain,
-                                 double range)
+                                 double range,
+                                 std::vector<uint8_t> *rawClipped = nullptr)
 {
     std::vector<uint16_t> raw;
     extractCfa(samples, raw);
+    if (rawClipped) {
+        rawClipped->assign(raw.size(), 0);
+        for (size_t index = 0; index < raw.size(); ++index) {
+            (*rawClipped)[index] = raw[index] >= kWhiteLevel ? 1 : 0;
+        }
+    }
     const std::array<double, 4> blacks = cfaBlackLevels(dumpBlack);
     std::vector<float> cfa(raw.size());
     superccd::parallel::forRows(kCfaHeight, 32, [&](int i, unsigned) {
@@ -2065,11 +2075,13 @@ namespace {
 void mergeDynamicRangeCfa(const Capture &capture,
                           const DevelopOptions &options,
                           std::vector<float> &cfa,
-                          DevelopResult &stats)
+                          DevelopResult &stats,
+                          std::vector<uint8_t> *clipped)
 {
     cfa = normalizedCfa(capture.samples, capture.black, capture.parityGain, referenceRange(capture));
+    std::vector<uint8_t> mainClipped;
     std::vector<float> main = normalizedCfa(capture.mainSamples, capture.mainBlack, mainResponse(capture),
-                                            referenceRange(capture));
+                                            referenceRange(capture), clipped ? &mainClipped : nullptr);
     {
         const std::vector<float> rawReference = cfa;
         stats.repairedPhotosites = removeDefects(capture, options, 0, cfa, &main);
@@ -2115,6 +2127,24 @@ void mergeDynamicRangeCfa(const Capture &capture,
             state[index] = weight >= 1.0 ? 2 : 1;
         }
     });
+    if (clipped) {
+        // A site is clipped where any .AM photosite projected onto it clipped
+        // (the same taps as above).
+        const auto clippedAt = [&](int i, int j) {
+            i = std::clamp(i, 0, kCfaHeight - 1);
+            j = std::clamp(j, 0, kCfaWidth - 1);
+            return mainClipped[static_cast<size_t>(i) * kCfaWidth + j] != 0;
+        };
+        clipped->assign(cfa.size(), 0);
+        superccd::parallel::forRows(kCfaHeight, 32, [&](int i, unsigned) {
+            for (int j = 0; j < kCfaWidth; ++j) {
+                const bool any = cfaColor(i, j) == 1
+                    ? clippedAt(i, j) || clippedAt(i - 1, j - 1)
+                    : clippedAt(i, j) || clippedAt(i - 2, j) || clippedAt(i, j - 2) || clippedAt(i - 2, j - 2);
+                (*clipped)[static_cast<size_t>(i) * kCfaWidth + j] = any ? 1 : 0;
+            }
+        });
+    }
     stats.peak = 1.0;
     stats.blendedSites = 0;
     stats.replacedSites = 0;
@@ -2229,33 +2259,468 @@ std::array<double, 3> whiteBalance(const Capture &capture)
     return multipliers;
 }
 
+std::array<double, 3> balancedClip(const std::array<double, 3> &clip,
+                                   const std::array<double, 3> &multipliers)
+{
+    return {clip[0] * multipliers[0], clip[1] * multipliers[1], clip[2] * multipliers[2]};
+}
+
+// Separable Gaussian blur of a small grid, in place, with a normalized kernel.
+void blurGrid(std::vector<double> &grid, int width, int height, double sigma)
+{
+    const int radius = std::max(1, static_cast<int>(std::ceil(3.0 * sigma)));
+    std::vector<double> kernel(static_cast<size_t>(2 * radius + 1));
+    double total = 0.0;
+    for (int k = -radius; k <= radius; ++k) {
+        kernel[static_cast<size_t>(k + radius)] = std::exp(-0.5 * k * k / (sigma * sigma));
+        total += kernel[static_cast<size_t>(k + radius)];
+    }
+    for (double &value : kernel) {
+        value /= total;
+    }
+    std::vector<double> temp(grid.size(), 0.0);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            double sum = 0.0;
+            for (int k = -radius; k <= radius; ++k) {
+                const int xx = std::clamp(x + k, 0, width - 1);
+                sum += kernel[static_cast<size_t>(k + radius)] * grid[static_cast<size_t>(y) * width + xx];
+            }
+            temp[static_cast<size_t>(y) * width + x] = sum;
+        }
+    }
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            double sum = 0.0;
+            for (int k = -radius; k <= radius; ++k) {
+                const int yy = std::clamp(y + k, 0, height - 1);
+                sum += kernel[static_cast<size_t>(k + radius)] * temp[static_cast<size_t>(yy) * width + x];
+            }
+            grid[static_cast<size_t>(y) * width + x] = sum;
+        }
+    }
+}
+
+// Highlight reconstruction on a white-balanced CFA, before the demosaic.
+//
+// Where a channel clipped, the channels that did not still carry the shape of
+// the light: a sunset clips red and green long before blue, and the clouds in it
+// live on in blue alone. Each clipped photosite is rebuilt as an unclipped
+// channel of its 2x2 block times the ratio between the two, measured on the
+// photosites just under the clip around it.
+//
+// This runs on the raw photosites on purpose. After a demosaic the photosites
+// next to a clipped area carry the clipped values of their neighbours, which is
+// exactly where the colour just under the clip has to be read; measured there,
+// a sunset comes out too green and too grey.
+//
+// clipped flags the clipped sites (one byte per site); the flags of the sites
+// rebuilt here are cleared. Sites where all three colours clipped keep theirs.
+void rebuildClippedCfa(std::vector<float> &cfa,
+                       std::vector<uint8_t> &clipped,
+                       const std::array<double, 3> &clipLevel)
+{
+    // One RGB sample per 2x2 block (one R, two G, one B in GBRG). Bit c of
+    // bits: a site of colour c in the block clipped.
+    const int bw = kCfaWidth / 2;
+    const int bh = kCfaHeight / 2;
+    const size_t blocks = static_cast<size_t>(bw) * bh;
+    std::vector<float> rgb(blocks * 3, 0.0f);
+    std::vector<uint8_t> bits(blocks, 0);
+    bool any = false;
+    for (int by = 0; by < bh; ++by) {
+        for (int bx = 0; bx < bw; ++bx) {
+            const size_t b = static_cast<size_t>(by) * bw + bx;
+            float sum[3] = {0.0f, 0.0f, 0.0f};
+            int count[3] = {0, 0, 0};
+            for (int dy = 0; dy < 2; ++dy) {
+                for (int dx = 0; dx < 2; ++dx) {
+                    const int i = 2 * by + dy;
+                    const int j = 2 * bx + dx;
+                    const size_t site = static_cast<size_t>(i) * kCfaWidth + j;
+                    const int c = cfaColor(i, j);
+                    sum[c] += cfa[site];
+                    ++count[c];
+                    if (clipped[site]) {
+                        bits[b] |= static_cast<uint8_t>(1u << c);
+                        any = true;
+                    }
+                }
+            }
+            for (int c = 0; c < 3; ++c) {
+                rgb[b * 3 + static_cast<size_t>(c)] = count[c] > 0 ? sum[c] / static_cast<float>(count[c]) : 0.0f;
+            }
+        }
+    }
+    if (!any) {
+        return;
+    }
+
+    // Colour is measured one block away from any clipped photosite of the
+    // colours involved, so no sample is itself a clipped one.
+    std::vector<uint8_t> near(blocks, 0);
+    for (int by = 0; by < bh; ++by) {
+        for (int bx = 0; bx < bw; ++bx) {
+            uint8_t value = 0;
+            for (int y = std::max(0, by - 1); y <= std::min(bh - 1, by + 1); ++y) {
+                for (int x = std::max(0, bx - 1); x <= std::min(bw - 1, bx + 1); ++x) {
+                    value |= bits[static_cast<size_t>(y) * bw + x];
+                }
+            }
+            near[static_cast<size_t>(by) * bw + bx] = value;
+        }
+    }
+
+    // Ratio fields channel / reference on a coarse grid of cells, at three
+    // scales: the clipped sky continues the colour at its own edge, so the
+    // finest scale with enough samples wins; deep inside a large clipped area
+    // only the coarser ones reach. The brightest samples count far more: a
+    // sunset gets more saturated toward its brightest part, and dimmer,
+    // cloudier samples would pull the estimate toward grey.
+    constexpr int kCell = 4; // blocks per cell side (8 photosites)
+    const int gw = (bw + kCell - 1) / kCell;
+    const int gh = (bh + kCell - 1) / kCell;
+    const size_t cells = static_cast<size_t>(gw) * gh;
+    std::array<std::vector<double>, 9> num;
+    std::array<std::vector<double>, 9> den;
+    for (int c = 0; c < 3; ++c) {
+        for (int r = 0; r < 3; ++r) {
+            if (r != c) {
+                num[static_cast<size_t>(c * 3 + r)].assign(cells, 0.0);
+                den[static_cast<size_t>(c * 3 + r)].assign(cells, 0.0);
+            }
+        }
+    }
+    for (int by = 0; by < bh; ++by) {
+        const size_t cellRow = static_cast<size_t>(by / kCell) * gw;
+        for (int bx = 0; bx < bw; ++bx) {
+            const size_t b = static_cast<size_t>(by) * bw + bx;
+            const float *v = rgb.data() + b * 3;
+            for (int c = 0; c < 3; ++c) {
+                if ((near[b] >> c) & 1u || v[c] < 0.5 * clipLevel[static_cast<size_t>(c)]) {
+                    continue;
+                }
+                const double level = v[c] / clipLevel[static_cast<size_t>(c)];
+                const double weight = level * level * level * level;
+                for (int r = 0; r < 3; ++r) {
+                    if (r == c || (near[b] >> r) & 1u ||
+                        v[r] < 0.02 * clipLevel[static_cast<size_t>(r)]) {
+                        continue;
+                    }
+                    const size_t k = static_cast<size_t>(c * 3 + r);
+                    num[k][cellRow + bx / kCell] += weight * v[c] / v[r];
+                    den[k][cellRow + bx / kCell] += weight;
+                }
+            }
+        }
+    }
+    constexpr int kScales = 3;
+    constexpr double kScaleSigma[kScales] = {2.0, 6.0, 18.0}; // in cells
+    // Sample weight per cell (of up to 16) below which a scale is too thin.
+    constexpr double kMinDensity[kScales] = {0.3, 0.1, 1.0e-5};
+    std::array<std::array<std::vector<double>, 9>, kScales> numScale;
+    std::array<std::array<std::vector<double>, 9>, kScales> denScale;
+    for (int scale = 0; scale < kScales; ++scale) {
+        for (size_t k = 0; k < 9; ++k) {
+            if (!num[k].empty()) {
+                numScale[static_cast<size_t>(scale)][k] = num[k];
+                denScale[static_cast<size_t>(scale)][k] = den[k];
+                blurGrid(numScale[static_cast<size_t>(scale)][k], gw, gh, kScaleSigma[scale]);
+                blurGrid(denScale[static_cast<size_t>(scale)][k], gw, gh, kScaleSigma[scale]);
+            }
+        }
+    }
+
+    // A rebuilt channel goes at most 2 EV over its clip: beyond that a light
+    // source is a white blob in any rendering, and ratios measured on its glow
+    // (sodium lamps, red/blue near 20) would only make noise.
+    constexpr double kMaxOverClip = 4.0;
+
+    // A rebuilt channel is its reference times a ratio of 2 to 4, and so is
+    // the reference's noise: a dim blue would rebuild red and green far noisier
+    // than anything else at their level, more than the noise reduction, which
+    // goes by level, takes out. A photosite ratio times brighter has only
+    // sqrt(ratio) times the shot noise, so the detail of the reference (its
+    // difference from a local mean) is scaled by 1 / sqrt(ratio). Its own
+    // photosites are scaled with it, so all three colours of a block keep the
+    // same proportions for the demosaic.
+    constexpr double kRefSigma = 1.5; // in blocks
+    std::vector<float> smooth(blocks * 3, 0.0f);
+    for (int c = 0; c < 3; ++c) {
+        std::vector<double> mean(blocks, 0.0);
+        std::vector<double> mass(blocks, 0.0);
+        for (size_t b = 0; b < blocks; ++b) {
+            if (!((bits[b] >> c) & 1u)) {
+                mean[b] = rgb[b * 3 + static_cast<size_t>(c)];
+                mass[b] = 1.0;
+            }
+        }
+        blurGrid(mean, bw, bh, kRefSigma);
+        blurGrid(mass, bw, bh, kRefSigma);
+        for (size_t b = 0; b < blocks; ++b) {
+            smooth[b * 3 + static_cast<size_t>(c)] =
+                mass[b] > 1.0e-6 ? static_cast<float>(mean[b] / mass[b]) : rgb[b * 3 + static_cast<size_t>(c)];
+        }
+    }
+    // The reference values the rebuild used, per block: negative where none.
+    std::vector<float> reference(blocks * 3, -1.0f);
+    std::vector<float> estimate(blocks * 3, 0.0f);
+    superccd::parallel::forRows(bh, 16, [&](int by, unsigned) {
+        const double gy = std::clamp((by + 0.5) / kCell - 0.5, 0.0, gh - 1.0);
+        const int y0 = std::min(static_cast<int>(gy), gh - 1);
+        const int y1 = std::min(y0 + 1, gh - 1);
+        const double fy = gy - y0;
+        for (int bx = 0; bx < bw; ++bx) {
+            const size_t b = static_cast<size_t>(by) * bw + bx;
+            const uint8_t m = bits[b];
+            if (m == 0 || m == 7) {
+                continue;
+            }
+            const double gx = std::clamp((bx + 0.5) / kCell - 0.5, 0.0, gw - 1.0);
+            const int x0 = std::min(static_cast<int>(gx), gw - 1);
+            const int x1 = std::min(x0 + 1, gw - 1);
+            const double fx = gx - x0;
+            auto sample = [&](const std::vector<double> &g) {
+                const double top = g[static_cast<size_t>(y0) * gw + x0] * (1.0 - fx) +
+                                   g[static_cast<size_t>(y0) * gw + x1] * fx;
+                const double bottom = g[static_cast<size_t>(y1) * gw + x0] * (1.0 - fx) +
+                                      g[static_cast<size_t>(y1) * gw + x1] * fx;
+                return top * (1.0 - fy) + bottom * fy;
+            };
+            double ratios[9] = {};
+            double keep[3] = {1.0, 1.0, 1.0};
+            for (int c = 0; c < 3; ++c) {
+                if (!((m >> c) & 1u)) {
+                    continue;
+                }
+                for (int r = 0; r < 3; ++r) {
+                    if (r == c || (m >> r) & 1u) {
+                        continue;
+                    }
+                    const size_t k = static_cast<size_t>(c * 3 + r);
+                    for (int scale = 0; scale < kScales; ++scale) {
+                        const double d = sample(denScale[static_cast<size_t>(scale)][k]);
+                        if (d >= kMinDensity[scale]) {
+                            ratios[k] = sample(numScale[static_cast<size_t>(scale)][k]) / d;
+                            break;
+                        }
+                    }
+                    if (ratios[k] > 1.0) {
+                        keep[r] = std::min(keep[r], 1.0 / std::sqrt(ratios[k]));
+                    }
+                }
+            }
+            double v[3];
+            for (int r = 0; r < 3; ++r) {
+                const double own = rgb[b * 3 + static_cast<size_t>(r)];
+                const double base = smooth[b * 3 + static_cast<size_t>(r)];
+                v[r] = base + keep[r] * (own - base);
+            }
+            for (int c = 0; c < 3; ++c) {
+                if (!((m >> c) & 1u)) {
+                    continue;
+                }
+                double sum = 0.0;
+                double weight = 0.0;
+                for (int r = 0; r < 3; ++r) {
+                    const double ratio = ratios[c * 3 + r];
+                    if (ratio <= 0.0) {
+                        continue; // Clipped too, or no measured colour anywhere near
+                    }
+                    // Weighted by the reference level: the brighter channel is
+                    // the less noisy guide.
+                    const double w = std::max(v[r], 0.0);
+                    sum += w * v[r] * ratio;
+                    weight += w;
+                    reference[b * 3 + static_cast<size_t>(r)] = static_cast<float>(v[r]);
+                }
+                if (weight > 0.0) {
+                    estimate[b * 3 + static_cast<size_t>(c)] = static_cast<float>(sum / weight);
+                }
+            }
+        }
+    });
+
+    // A clipped photosite saw at least its clip level, but clamping each
+    // estimate to it would leave the rebuilt channel flat wherever the measured
+    // colour puts it just under the clip, while the reference beside it keeps
+    // its noise. The demosaic interpolates green from colour ratios and would
+    // carry that noise, several times over, into the flat channel, then into
+    // blue: specks of no blue at all. So the estimate keeps the proportions of
+    // its reference, and is raised as a whole wherever its local mean falls
+    // under the clip.
+    constexpr double kLiftSigma = 2.0; // in blocks
+    constexpr double kMinUnderClip = 0.5;
+    for (int c = 0; c < 3; ++c) {
+        std::vector<double> mean(blocks, 0.0);
+        std::vector<double> mass(blocks, 0.0);
+        bool used = false;
+        for (size_t b = 0; b < blocks; ++b) {
+            const float e = estimate[b * 3 + static_cast<size_t>(c)];
+            if (e > 0.0f) {
+                mean[b] = e;
+                mass[b] = 1.0;
+                used = true;
+            }
+        }
+        if (!used) {
+            continue;
+        }
+        blurGrid(mean, bw, bh, kLiftSigma);
+        blurGrid(mass, bw, bh, kLiftSigma);
+        const double floorLevel = clipLevel[static_cast<size_t>(c)];
+        superccd::parallel::forRows(bh, 32, [&](int by, unsigned) {
+            for (int bx = 0; bx < bw; ++bx) {
+                const size_t b = static_cast<size_t>(by) * bw + bx;
+                float &e = estimate[b * 3 + static_cast<size_t>(c)];
+                if (e <= 0.0f || mass[b] <= 0.0) {
+                    continue;
+                }
+                const double local = mean[b] / mass[b];
+                const double lift = local > 0.0 ? std::max(1.0, floorLevel / local) : 1.0;
+                e = static_cast<float>(std::clamp(e * lift, kMinUnderClip * floorLevel,
+                                                  kMaxOverClip * floorLevel));
+            }
+        });
+    }
+
+    superccd::parallel::forRows(kCfaHeight, 32, [&](int i, unsigned) {
+        const int by = std::min(i / 2, bh - 1);
+        for (int j = 0; j < kCfaWidth; ++j) {
+            const size_t site = static_cast<size_t>(i) * kCfaWidth + j;
+            const int bx = std::min(j / 2, bw - 1);
+            const size_t slot = (static_cast<size_t>(by) * bw + bx) * 3 +
+                                static_cast<size_t>(cfaColor(i, j));
+            if (!clipped[site]) {
+                // A reference photosite moves with its smoothed block value.
+                if (reference[slot] >= 0.0f) {
+                    cfa[site] += reference[slot] - rgb[slot];
+                }
+                continue;
+            }
+            const float value = estimate[slot];
+            if (value > 0.0f) {
+                cfa[site] = value;
+                clipped[site] = 0;
+            }
+        }
+    });
+}
+
 // clip holds the level, per colour, where the data stops recording (camera
-// RGB). A photosite at that level only says the light was at least that
-// much. After white balance the clipped red and blue land above the clipped
-// green (by the multipliers, about 2x), which turns a clipped white highlight
-// magenta and lets the demosaic spread that colour onto its edge. Clipped
-// photosites are therefore capped at the lowest white-balanced clip level, so a
-// clipped area is white. Photosites below their clip level are not touched.
+// RGB). A photosite at that level only says the light was at least that much.
+// Clipped photosites are first rebuilt from the colours that did not clip
+// (rebuildClippedCfa). Those that cannot be (all three colours clipped) are
+// capped at the lowest white-balanced clip level: after white balance the
+// clipped red and blue land above the clipped green (by the multipliers, about
+// 2x), which would turn a clipped white highlight magenta and let the demosaic
+// spread that colour onto its edge. Photosites below their clip level are not
+// touched.
+//
+// rawClipped, when given, flags the photosites that clipped in the raw data.
+// They count as clipped as long as they still read near their clip (defect
+// removal may have replaced a hot one by its neighbours since).
 void balanceCfa(std::vector<float> &cfa,
                 const std::array<double, 3> &multipliers,
-                const std::array<double, 3> &clip)
+                const std::array<double, 3> &clip,
+                const std::vector<uint8_t> *rawClipped = nullptr)
 {
+    constexpr double kRawClipFloor = 0.9;
     double cap = 1.0e30;
     for (size_t c = 0; c < 3; ++c) {
         cap = std::min(cap, clip[c] * multipliers[c]);
     }
+    std::vector<uint8_t> clipped(cfa.size(), 0);
     superccd::parallel::forRows(kCfaHeight, 32, [&](int i, unsigned) {
         float *row = cfa.data() + static_cast<size_t>(i) * kCfaWidth;
+        uint8_t *flags = clipped.data() + static_cast<size_t>(i) * kCfaWidth;
         for (int j = 0; j < kCfaWidth; ++j) {
             const size_t color = static_cast<size_t>(cfaColor(i, j));
             const double value = row[j];
-            double balanced = value * multipliers[color];
-            if (value >= 0.998 * clip[color]) {
-                balanced = std::min(balanced, cap);
+            const bool raw = rawClipped != nullptr &&
+                (*rawClipped)[static_cast<size_t>(i) * kCfaWidth + j] != 0;
+            if (value >= 0.998 * clip[color] || (raw && value >= kRawClipFloor * clip[color])) {
+                flags[j] = 1;
             }
-            row[j] = static_cast<float>(balanced);
+            row[j] = static_cast<float>(value * multipliers[color]);
         }
     });
+    // The sensor saturates softly: inside a clipped area some photosites read
+    // a little under the clip (0.91 to 0.997 of it on a dusk sky). Left as they
+    // are, they stay at about the clip while everything around them is rebuilt
+    // from its reference, and show as specks that no noise reduction removes
+    // (they are not noise, but a break in the colour ratios). A photosite that
+    // close to its clip with most of its same-colour neighbours clipped is
+    // rebuilt with them.
+    constexpr double kJoinLevel = 0.9;
+    constexpr int kMostNeighbours = 5; // of the 8 same-colour neighbours
+    std::vector<uint8_t> joined(cfa.size(), 0);
+    superccd::parallel::forRows(kCfaHeight, 32, [&](int i, unsigned) {
+        for (int j = 0; j < kCfaWidth; ++j) {
+            const size_t site = static_cast<size_t>(i) * kCfaWidth + j;
+            if (clipped[site]) {
+                continue;
+            }
+            const size_t color = static_cast<size_t>(cfaColor(i, j));
+            if (cfa[site] < kJoinLevel * clip[color] * multipliers[color]) {
+                continue;
+            }
+            int neighbours = 0;
+            for (int dy = -2; dy <= 2; dy += 2) {
+                for (int dx = -2; dx <= 2; dx += 2) {
+                    const int y = i + dy;
+                    const int x = j + dx;
+                    if ((dy != 0 || dx != 0) && y >= 0 && y < kCfaHeight && x >= 0 && x < kCfaWidth &&
+                        clipped[static_cast<size_t>(y) * kCfaWidth + x]) {
+                        ++neighbours;
+                    }
+                }
+            }
+            joined[site] = neighbours >= kMostNeighbours ? 1 : 0;
+        }
+    });
+    for (size_t site = 0; site < cfa.size(); ++site) {
+        clipped[site] |= joined[site];
+    }
+    rebuildClippedCfa(cfa, clipped, balancedClip(clip, multipliers));
+    superccd::parallel::forRows(kCfaHeight, 32, [&](int i, unsigned) {
+        float *row = cfa.data() + static_cast<size_t>(i) * kCfaWidth;
+        const uint8_t *flags = clipped.data() + static_cast<size_t>(i) * kCfaWidth;
+        for (int j = 0; j < kCfaWidth; ++j) {
+            if (flags[j]) {
+                row[j] = std::min(row[j], static_cast<float>(cap));
+            }
+        }
+    });
+}
+
+// The level a demosaic of cfa must reach: at least floor, and every rebuilt
+// highlight above it.
+double cfaRange(const std::vector<float> &cfa, double floor)
+{
+    float highest = 0.0f;
+    for (float value : cfa) {
+        highest = std::max(highest, value);
+    }
+    return std::max(floor, static_cast<double>(highest));
+}
+
+// After rebuildClippedCfa the data runs past the clip levels, so the peak follows
+// it. The renderer's own per-pixel highlight repair is turned off (ceiling out
+// of reach): it judges clipping by level alone, and on rebuilt highlights it
+// would take two channels over their old clip for a cyan lamp and fade the
+// rebuilt sunset colour toward white.
+void finishHighlights(DevelopResult &result, const std::array<double, 3> &clip)
+{
+    for (size_t c = 0; c < 3; ++c) {
+        result.recorded[c] = static_cast<float>(clip[c]);
+    }
+    float highest = 0.0f;
+    for (float value : result.rgb) {
+        highest = std::max(highest, value);
+    }
+    result.peak = std::max(result.peak, static_cast<double>(highest));
+    result.ceiling = {1.0e9f, 1.0e9f, 1.0e9f};
 }
 
 void unbalanceRgb(std::vector<float> &rgb, const std::array<double, 3> &multipliers)
@@ -2288,29 +2753,31 @@ bool developCapture(const Capture &capture,
     if (result.mode == MergeMode::DynamicRange) {
         // The merge itself works in camera RGB, where clipping is per channel.
         std::vector<float> merged;
-        mergeDynamicRangeCfa(capture, options, merged, result);
+        std::vector<uint8_t> mergedClipped;
+        mergeDynamicRangeCfa(capture, options, merged, result, &mergedClipped);
         equilibrateGreens(merged);
         // Clipped only where the shorter .AM exposure clipped as well.
-        balanceCfa(merged, multipliers,
-                   {1.0 / capture.mainGain[0], 1.0 / capture.mainGain[1], 1.0 / capture.mainGain[2]});
-        if (!demosaicNormalized(merged, result.peak * strongest, result.rgb, error)) {
+        const std::array<double, 3> clip = {
+            1.0 / capture.mainGain[0], 1.0 / capture.mainGain[1], 1.0 / capture.mainGain[2]};
+        balanceCfa(merged, multipliers, clip, &mergedClipped);
+        if (!demosaicNormalized(merged, cfaRange(merged, result.peak * strongest), result.rgb, error)) {
             return false;
         }
         unbalanceRgb(result.rgb, multipliers);
         result.width = kCfaWidth;
         result.height = kCfaHeight;
-        // Highlights stop where the .AM set clips.
-        for (size_t c = 0; c < 3; ++c) {
-            result.ceiling[c] = static_cast<float>(0.998 / capture.mainGain[c]);
-        }
+        finishHighlights(result, clip);
         return true;
     }
 
+    std::vector<uint8_t> subClipped;
+    std::vector<uint8_t> mainClipped;
     std::vector<float> subCfa = normalizedCfa(capture.samples, capture.black, capture.parityGain,
-                                              referenceRange(capture));
+                                              referenceRange(capture), &subClipped);
     std::vector<float> mainCfa;
     if (result.mode != MergeMode::SingleSet) {
-        mainCfa = normalizedCfa(capture.mainSamples, capture.mainBlack, mainResponse(capture), referenceRange(capture));
+        mainCfa = normalizedCfa(capture.mainSamples, capture.mainBlack, mainResponse(capture), referenceRange(capture),
+                                &mainClipped);
         const std::vector<float> subReference = subCfa;
         result.repairedPhotosites = removeDefects(capture, options, 0, subCfa, &mainCfa);
         result.repairedPhotosites += removeDefects(capture, options, 1, mainCfa, &subReference);
@@ -2318,23 +2785,26 @@ bool developCapture(const Capture &capture,
         result.repairedPhotosites = removeDefects(capture, options, 0, subCfa, nullptr);
     }
     equilibrateGreens(subCfa);
-    balanceCfa(subCfa, multipliers, {1.0, 1.0, 1.0});
+    const std::array<double, 3> subClip = {1.0, 1.0, 1.0};
+    balanceCfa(subCfa, multipliers, subClip, &subClipped);
+    const double subRange = cfaRange(subCfa, strongest);
     std::vector<float> subRgb;
     if (result.mode == MergeMode::SingleSet) {
-        if (!demosaicNormalized(subCfa, strongest, subRgb, error)) {
+        if (!demosaicNormalized(subCfa, subRange, subRgb, error)) {
             return false;
         }
         unbalanceRgb(subRgb, multipliers);
         result.rgb = std::move(subRgb);
         result.width = kCfaWidth;
         result.height = kCfaHeight;
-        result.ceiling = {0.998f, 0.998f, 0.998f};
+        finishHighlights(result, subClip);
         return true;
     }
 
     equilibrateGreens(mainCfa);
-    balanceCfa(mainCfa, multipliers,
-               {1.0 / capture.mainGain[0], 1.0 / capture.mainGain[1], 1.0 / capture.mainGain[2]});
+    const std::array<double, 3> mainClip = {
+        1.0 / capture.mainGain[0], 1.0 / capture.mainGain[1], 1.0 / capture.mainGain[2]};
+    balanceCfa(mainCfa, multipliers, mainClip, &mainClipped);
     timer.mark("normalize + green equilibration");
     std::vector<float> mainRgb;
     QString mainError;
@@ -2342,10 +2812,11 @@ bool developCapture(const Capture &capture,
     for (size_t c = 0; c < 3; ++c) {
         mainRange = std::max(mainRange, multipliers[c] / capture.mainGain[c]);
     }
+    mainRange = cfaRange(mainCfa, mainRange);
     std::future<bool> mainDone = std::async(std::launch::async, [&]() {
         return demosaicNormalized(mainCfa, mainRange, mainRgb, mainError);
     });
-    const bool subOk = demosaicNormalized(subCfa, strongest, subRgb, error);
+    const bool subOk = demosaicNormalized(subCfa, subRange, subRgb, error);
     const bool mainOk = mainDone.get();
     if (!subOk) {
         return false;
@@ -2373,7 +2844,8 @@ bool developCapture(const Capture &capture,
         mergeSets(subRgb, mainRgb, result.rgb, result.width, result.height);
     }
     unbalanceRgb(result.rgb, multipliers);
-    result.ceiling = {0.998f, 0.998f, 0.998f};
+    finishHighlights(result, {std::min(subClip[0], mainClip[0]), std::min(subClip[1], mainClip[1]),
+                              std::min(subClip[2], mainClip[2])});
     return true;
 }
 

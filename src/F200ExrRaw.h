@@ -228,6 +228,9 @@ struct DevelopResult {
     std::vector<float> rgb; // Camera RGB, interleaved, 1.0 = .RAW white, WB not applied
     double peak = 1.0;      // Highest level in the data, 1.0 = .RAW white
     std::array<float, 3> ceiling = {1.0f, 1.0f, 1.0f}; // Level where each channel stops recording
+    // Level where the data stopped recording before the highlights over it
+    // were rebuilt (ceiling is then out of reach: nothing left to rebuild).
+    std::array<float, 3> recorded = {1.0e9f, 1.0e9f, 1.0e9f};
     size_t blendedSites = 0;  // DynamicRange: sites that mix in the .AM set
     size_t replacedSites = 0; // DynamicRange: sites taken from the .AM set alone
     size_t repairedPhotosites = 0; // Defects replaced, both sets
@@ -267,10 +270,12 @@ bool developCapture(const Capture &capture,
 // DynamicRange mode on the .RAW grid: the GBRG CFA (kCfaWidth x kCfaHeight) of
 // the .RAW set with the .AM set projected onto its sites and blended in towards
 // clipping. 1.0 = .RAW white; highlights continue to about 1 / gain.
+// clipped, when given, flags the sites whose .AM data clipped in the raw.
 void mergeDynamicRangeCfa(const Capture &capture,
                           const DevelopOptions &options,
                           std::vector<float> &cfa,
-                          DevelopResult &stats);
+                          DevelopResult &stats,
+                          std::vector<uint8_t> *clipped = nullptr);
 
 // Reads only what the file list needs: the JPEG's metadata and a thumbnail.
 bool readListInfo(const QString &rawPath,

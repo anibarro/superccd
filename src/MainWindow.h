@@ -51,6 +51,7 @@ protected:
 private slots:
     void onAddFiles();
     void onRemoveSelectedFiles();
+    void onRemoveAllFiles();
     void onSelectOutputFolder();
     void onConvertCurrent();
     void onConvertAll();
@@ -70,6 +71,7 @@ private slots:
     void onShowExposureToolsToggled(bool enabled);
 
 private:
+    void clearPreviewForEmptyList();
     enum class Develop {
         Exposure,
         Contrast,
@@ -131,6 +133,9 @@ private:
     void queueAutoPreview();
     void applyWhiteBalancePickerSample();
     QPointF previewCanvasPosition(QObject *watched, const QPointF &position) const;
+    // Switches the preview between fitting the window and 100%, which keeps
+    // the point at canvasPosition under the pointer.
+    void togglePreviewFitZoom(const QPointF &canvasPosition);
     bool hasCurrentPreview() const;
     bool convertOneFile(const QString &inputPath,
                         const QString &outputFolder,
@@ -212,6 +217,7 @@ private:
     QPushButton *m_temperatureAsShotButton = nullptr;
     int m_temperatureKelvin = 0; // 0 keeps the white balance as shot
     QCheckBox *m_reconstructCheckBox = nullptr;
+    QString m_reconstructToolTip;
     superccd::SceneImagePtr m_scene;
     QImage m_adjustedDisplayImage;
     bool m_previewDragging = false;

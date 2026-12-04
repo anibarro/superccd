@@ -23,6 +23,9 @@ constexpr int kColorStep = 4;
 constexpr float kHardThreshold = 2.7f;
 // Share of the flattest blocks that the noise is measured on.
 constexpr double kFlatShare = 0.15;
+// Share of a channel's recording ceiling from which the local level counts as
+// rebuilt rather than recorded.
+constexpr float kRecordedShare = 0.98f;
 // Upper bound for the measured noise relative to the model: noise of three fully
 // correlated channels could reach (1 + 2 + 1)^2 / (1 + 4 + 1) = 2.7 in luminance.
 // Highly textured pictures read high, so the bound also limits their error.
@@ -31,6 +34,13 @@ constexpr float kMaxCoefficient = 3.0f;
 // Share of the coarser grain (a 3x3 blur of the removed noise) that a luminance
 // setting below the best one puts back, relative to the finest grain.
 constexpr float kKeptCoarseGrain = 0.25f;
+// Colour is never filtered below this strength (1.0 is the statistically best
+// setting). At 1.0 the colour noise peaks that pass for structure survive as a
+// woven pattern of short horizontal and vertical streaks on flat areas (a dusk
+// sea at ISO 400 shows it plainly); at 1.5 they are gone. Lower settings put
+// part of the removed colour noise back as fine grain instead, as luminance
+// does below 1.0.
+constexpr float kChromaFilterFloor = 1.5f;
 
 struct Plane {
     int width = 0;
@@ -225,7 +235,10 @@ inline void loadBlock(const Plane &plane, int x, int y, float *block)
 // low, and read low). Blocks near black are left out when there are enough
 // others: clipping at black lowers their noise below the model, and being flat
 // they would otherwise make up most of the choice.
-std::array<float, kCoefficients> measureNoise(const Plane &plane, const Plane &deviation, float blackDeviation)
+std::array<float, kCoefficients> measureNoise(const Plane &plane,
+                                              const Plane &deviation,
+                                              const Plane &recorded,
+                                              float blackDeviation)
 {
     std::array<float, kCoefficients> profile{};
     const int blocksX = plane.width / kBlock;
@@ -243,6 +256,7 @@ std::array<float, kCoefficients> measureNoise(const Plane &plane, const Plane &d
     std::vector<float> coefficients(count * kCoefficients);
     std::vector<float> energy(count);
     std::vector<unsigned char> bright(count);
+    std::vector<unsigned char> rebuilt(count);
     parallel::forRows(usedY, 4, [&](int by, unsigned) {
         float block[kCoefficients];
         float out[kCoefficients];
@@ -264,10 +278,29 @@ std::array<float, kCoefficients> measureNoise(const Plane &plane, const Plane &d
             }
             energy[index] = sum;
             bright[index] = deviation.row(y0 + kBlock / 2)[x0 + kBlock / 2] >= 2.0f * blackDeviation;
+            rebuilt[index] = std::min({recorded.row(y0)[x0], recorded.row(y0)[x0 + kBlock - 1],
+                                       recorded.row(y0 + kBlock / 2)[x0 + kBlock / 2],
+                                       recorded.row(y0 + kBlock - 1)[x0],
+                                       recorded.row(y0 + kBlock - 1)[x0 + kBlock - 1]}) < 0.5f;
             std::copy(out, out + kCoefficients, coefficients.begin() + static_cast<std::ptrdiff_t>(index * kCoefficients));
         }
     });
 
+    // Highlights rebuilt from other channels carry whatever noise the rebuild
+    // gave them, not the camera's: smooth, they would pass for the flattest
+    // blocks of all and make the whole picture read clean.
+    const size_t recordedCount = count - static_cast<size_t>(std::count(rebuilt.begin(), rebuilt.end(), 1));
+    const bool skipRebuilt = recordedCount >= std::max<size_t>(2000, count / 10);
+    size_t eligible = count;
+    if (skipRebuilt) {
+        for (size_t i = 0; i < count; ++i) {
+            if (rebuilt[i]) {
+                energy[i] = std::numeric_limits<float>::max();
+                bright[i] = 0;
+            }
+        }
+        eligible = recordedCount;
+    }
     const size_t brightCount = static_cast<size_t>(std::count(bright.begin(), bright.end(), 1));
     const bool skipDark = brightCount >= std::max<size_t>(2000, count / 10);
     if (skipDark) {
@@ -276,8 +309,8 @@ std::array<float, kCoefficients> measureNoise(const Plane &plane, const Plane &d
                 energy[i] = std::numeric_limits<float>::max();
             }
         }
+        eligible = brightCount;
     }
-    const size_t eligible = skipDark ? brightCount : count;
     const size_t chosen = std::max<size_t>(std::min<size_t>(eligible, 32),
                                            static_cast<size_t>(static_cast<double>(eligible) * kFlatShare));
     parallel::forRanges(1, kCoefficients, 1, [&](size_t begin, size_t end, unsigned) {
@@ -493,12 +526,13 @@ Plane upsample(const Plane &input, int width, int height)
 // Denoises one level: hard threshold, then Wiener with that result as pilot.
 Plane denoiseLevel(const Plane &input,
                    const Plane &deviation,
+                   const Plane &recorded,
                    float blackDeviation,
                    float strength,
                    int step,
                    float *measured)
 {
-    std::array<float, kCoefficients> profile = measureNoise(input, deviation, blackDeviation);
+    std::array<float, kCoefficients> profile = measureNoise(input, deviation, recorded, blackDeviation);
     if (measured != nullptr) {
         float meanSquare = 0.0f;
         for (int k = 1; k < kCoefficients; ++k) {
@@ -523,6 +557,7 @@ Plane denoiseLevel(const Plane &input,
 // than a block. step is the block spacing at this level (coarser levels use kStep).
 Plane denoisePyramid(const Plane &input,
                      const Plane &deviation,
+                     const Plane &recorded,
                      float blackDeviation,
                      int levels,
                      float strength,
@@ -532,10 +567,11 @@ Plane denoisePyramid(const Plane &input,
     const bool coarser = levels > 0 && std::min(input.width, input.height) >= 4 * kBlock;
     Plane coarse;
     if (coarser) {
-        coarse = denoisePyramid(downsample(input), downsample(deviation), blackDeviation, levels - 1, strength,
+        coarse = denoisePyramid(downsample(input), downsample(deviation), downsample(recorded), blackDeviation,
+                                levels - 1, strength,
                                 kStep, nullptr);
     }
-    Plane result = denoiseLevel(input, deviation, blackDeviation, strength, step, measured);
+    Plane result = denoiseLevel(input, deviation, recorded, blackDeviation, strength, step, measured);
     if (coarser) {
         const Plane low = upsample(downsample(result), result.width, result.height);
         const Plane replacement = upsample(coarse, result.width, result.height);
@@ -603,15 +639,22 @@ void reduceSceneNoise(SceneImage &scene, double luminance, double chroma, NoiseR
                           static_cast<float>(scene.asShotMul[2])};
 
     // Model variance of each white-balanced channel, from the local level.
+    // recorded is 1 where every channel is under the level where the camera
+    // stopped recording, 0 where the values were rebuilt.
     Plane variance[3];
+    Plane recorded(width, height, 1.0f);
     float blackVariance[3] = {};
     for (int c = 0; c < 3; ++c) {
         variance[c] = smoothChannel(scene, c, 2);
         const float scale = (mul[c] / mul[1]) * (mul[c] / mul[1]);
         blackVariance[c] = scene.noise.sigma(0.0f) * scene.noise.sigma(0.0f) * scale;
         Plane &plane = variance[c];
+        const float ceiling = kRecordedShare * scene.recordedCeiling[static_cast<size_t>(c)];
         parallel::forRanges(0, pixelCount, 1 << 16, [&](size_t begin, size_t end, unsigned) {
             for (size_t i = begin; i < end; ++i) {
+                if (plane.data[i] >= ceiling) {
+                    recorded.data[i] = 0.0f;
+                }
                 const float sd = scene.noise.sigma(plane.data[i]);
                 plane.data[i] = sd * sd * scale;
             }
@@ -641,16 +684,19 @@ void reduceSceneNoise(SceneImage &scene, double luminance, double chroma, NoiseR
             continue;
         }
         // Below the statistically best setting, luminance is filtered at that
-        // setting and part of the removed grain is put back. Filtering for less
+        // setting and part of the removed grain is put back (colour: below
+        // kChromaFilterFloor). Filtering for less
         // noise than there is would instead keep the noise peaks that happen to
         // pass for structure, which come out as worm-like patterns on smooth
         // areas. The grain is put back finest first: the camera's grain also has
         // a 2-4 pixel part that, on its own, forms a labyrinth pattern.
         float keptNoise = 0.0f;
-        if (channel == 0 && strength < 1.0f) {
+        const float floor = channel == 0 ? 1.0f : kChromaFilterFloor;
+        if (strength < floor) {
             // Squared, so that low settings take away grain gently.
-            keptNoise = 1.0f - strength * strength;
-            strength = 1.0f;
+            const float share = strength / floor;
+            keptNoise = 1.0f - share * share;
+            strength = floor;
         }
         const Plane original = keptNoise > 0.0f ? channels[channel] : Plane();
         Plane deviation(width, height);
@@ -671,7 +717,7 @@ void reduceSceneNoise(SceneImage &scene, double luminance, double chroma, NoiseR
             channel == 0 ? (blackVariance[0] + 4.0f * blackVariance[1] + blackVariance[2]) * 0.0625f
                          : blackVariance[1] + blackVariance[channel == 1 ? 0 : 2]);
         channels[channel] =
-            denoisePyramid(channels[channel], deviation, blackDeviation, levels, strength,
+            denoisePyramid(channels[channel], deviation, recorded, blackDeviation, levels, strength,
                            channel == 0 ? kStep : kColorStep, &measured);
         if (keptNoise > 0.0f) {
             Plane &filtered = channels[channel];

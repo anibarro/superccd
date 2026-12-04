@@ -61,6 +61,10 @@ struct SceneImage {
     // Camera RGB level where each channel stops recording. The defaults mean
     // "never", which turns highlight reconstruction off.
     std::array<float, 3> channelCeiling = {1.0e9f, 1.0e9f, 1.0e9f};
+    // Camera RGB level where each channel stops recording even when the
+    // reconstruction above is off because the values over it were already
+    // rebuilt: noise is not measured there.
+    std::array<float, 3> recordedCeiling = {1.0e9f, 1.0e9f, 1.0e9f};
     SceneNoiseModel noise;
 
     bool isValid() const
